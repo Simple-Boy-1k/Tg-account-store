@@ -1,13 +1,12 @@
 import asyncio
 import json
 import re
-import urllib.parse
 import urllib.request
 
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 
-from pyrogram import Client, filters
+from pyrogram import Client, enums, filters
 from pyrogram.errors import (
     PhoneCodeExpired,
     PhoneCodeInvalid,
@@ -39,6 +38,7 @@ app = Client(
     api_id=Config.API_ID,
     api_hash=Config.API_HASH,
     bot_token=Config.BOT_TOKEN,
+    parse_mode=enums.ParseMode.HTML,
     in_memory=True,
 )
 
