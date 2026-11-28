@@ -1,14 +1,12 @@
 import asyncio
+import re
 
 try:
     asyncio.get_event_loop()
 except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
 
-import inspect
-import re
 from pyrogram import Client, filters
-from pyrogram.raw import types as raw_types
 from pyrogram.errors import (
     PhoneCodeExpired,
     PhoneCodeInvalid,
@@ -36,69 +34,13 @@ app = Client(
 
 LOGIN_SESSIONS = {}
 
-GREEN_STYLE = "success"
-CUSTOM_EMOJI_ID = "5368324170671202286"
+
+def make_btn(text: str, callback_data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text, callback_data=callback_data)
 
 
-def green_btn(
-    text: str,
-    callback_data: str,
-    emoji_id: str = CUSTOM_EMOJI_ID,
-) -> InlineKeyboardButton:
-    """
-    Creates a green ('success') inline button with a custom premium emoji ID.
-    """
-    eid = str(emoji_id or CUSTOM_EMOJI_ID)
-    sig = inspect.signature(InlineKeyboardButton.__init__)
-    kwargs = {}
-
-    if "style" in sig.parameters:
-        kwargs["style"] = GREEN_STYLE
-
-    if "icon_custom_emoji_id" in sig.parameters and eid:
-        kwargs["icon_custom_emoji_id"] = eid
-
-    btn = InlineKeyboardButton(text, callback_data=callback_data, **kwargs)
-    btn._green_style = GREEN_STYLE
-    btn._custom_emoji_id = int(eid) if eid.isdigit() else None
-    return btn
-
-
-def green_markup(rows: list[list[InlineKeyboardButton]]):
-    """
-    Uses InlineKeyboardMarkup when style/icon_custom_emoji_id exist on InlineKeyboardButton,
-    otherwise builds a raw_types.ReplyInlineMarkup with green style and custom emoji icon.
-    """
-    sig = inspect.signature(InlineKeyboardButton.__init__)
-    has_native_style = "style" in sig.parameters
-    has_native_emoji = "icon_custom_emoji_id" in sig.parameters
-
-    if has_native_style and has_native_emoji:
-        return InlineKeyboardMarkup(rows)
-
-    raw_rows = []
-    for row in rows:
-        raw_buttons = []
-        for btn in row:
-            eid = getattr(btn, "_custom_emoji_id", int(CUSTOM_EMOJI_ID))
-            raw_btn = raw_types.KeyboardButtonCallback(
-                text=btn.text,
-                data=(btn.callback_data or "").encode("utf-8"),
-            )
-            if hasattr(raw_btn, "style"):
-                try:
-                    raw_btn.style = GREEN_STYLE
-                except Exception:
-                    pass
-            if eid and hasattr(raw_btn, "icon"):
-                try:
-                    raw_btn.icon = eid
-                except Exception:
-                    pass
-            raw_buttons.append(raw_btn)
-        raw_rows.append(raw_types.KeyboardButtonRow(buttons=raw_buttons))
-
-    return raw_types.ReplyInlineMarkup(rows=raw_rows)
+def make_markup(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(rows)
 
 
 def is_admin(_, __, message) -> bool:
@@ -109,15 +51,15 @@ def is_admin(_, __, message) -> bool:
 admin_filter = filters.create(is_admin)
 
 
-def main_menu_keyboard():
-    return green_markup(
+def main_menu_keyboard() -> InlineKeyboardMarkup:
+    return make_markup(
         [
             [
-                green_btn("Saved Accounts", "list_accounts"),
-                green_btn("Add Account", "add_start"),
+                make_btn("📦 Saved Accounts", "list_accounts"),
+                make_btn("➕ Add Account", "add_start"),
             ],
             [
-                green_btn("Refresh DB View", "list_accounts"),
+                make_btn("🔄 Refresh DB View", "list_accounts"),
             ],
         ]
     )
@@ -376,12 +318,12 @@ async def callback_handler(_, query):
         for d in docs:
             status_tag = "AVAIL" if d.get("status") == "available" else "LOGIN"
             label = f"[{status_tag}] {d.get('phone')} ({d.get('first_name')})"
-            rows.append([green_btn(label, f"acc:{str(d['_id'])}")])
-        rows.append([green_btn("Main Menu", "home")])
+            rows.append([make_btn(label, f"acc:{str(d['_id'])}")])
+        rows.append([make_btn("🏠 Main Menu", "home")])
 
         await query.message.edit_text(
             f"📦 **Saved Accounts ({len(docs)}):**\nLogin karne ke liye account select karein:",
-            reply_markup=green_markup(rows),
+            reply_markup=make_markup(rows),
         )
         await query.answer()
 
@@ -401,14 +343,14 @@ async def callback_handler(_, query):
             return
 
         set_account_status(acc_id, "in_login")
-        kb = green_markup(
+        kb = make_markup(
             [
-                [green_btn("Get OTP & 2FA", f"otp:{acc_id}")],
+                [make_btn("📩 Get OTP & 2FA", f"otp:{acc_id}")],
                 [
-                    green_btn("Mark Available", f"avail:{acc_id}"),
-                    green_btn("Delete", f"del:{acc_id}"),
+                    make_btn("✅ Mark Available", f"avail:{acc_id}"),
+                    make_btn("🗑 Delete", f"del:{acc_id}"),
                 ],
-                [green_btn("Back to List", "list_accounts")],
+                [make_btn("⬅️ Back to List", "list_accounts")],
             ]
         )
         await query.message.edit_text(
