@@ -11,10 +11,13 @@ except RuntimeError:
 
 from pyrogram import Client, enums, filters, raw
 from pyrogram.errors import (
+    AuthKeyDuplicated,
+    AuthKeyUnregistered,
     PhoneCodeExpired,
     PhoneCodeInvalid,
     PhoneNumberInvalid,
     SessionPasswordNeeded,
+    SessionRevoked,
 )
 from config import Config
 from crypto_utils import decrypt_text, encrypt_text
@@ -47,6 +50,8 @@ app = Client(
 
 USER_STATE = {}
 ADMIN_STATE = {}
+# stock_id -> {"revoked": bool, "returned_to_owner": bool, "owner_notified": bool}
+SESSION_META = {}
 
 # ================= CUSTOM PREMIUM EMOJI IDs =================
 EMOJI_MAIN = "5447602197439218445"
@@ -146,10 +151,10 @@ def _strip_tg_emojis(html_text: str) -> str:
 
 def _http_post_json(url: str, body: dict) -> bool:
     try:
-        raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        raw_data = json.dumps(body, separators=(",", ":")).encode("utf-8")
         req = urllib.request.Request(
             url,
-            data=raw,
+            data=raw_data,
             headers={"Content-Type": "application/json", "Connection": "keep-alive"},
             method="POST",
         )
@@ -319,11 +324,11 @@ def _verify_payment_via_bridge(user_id: int, amount: float, utr: str = "") -> tu
                 method="GET",
             )
             with urllib.request.urlopen(req, timeout=8) as resp:
-                raw = resp.read().decode("utf-8", errors="ignore").strip()
+                raw_resp = resp.read().decode("utf-8", errors="ignore").strip()
                 if resp.status < 200 or resp.status >= 300:
                     return False, "Bridge response error."
                 try:
-                    data = json.loads(raw)
+                    data = json.loads(raw_resp)
                 except Exception:
                     return False, "Invalid JSON from bridge."
                 paid = bool(data.get("paid") or data.get("verified") or data.get("success"))
@@ -335,6 +340,58 @@ def _verify_payment_via_bridge(user_id: int, amount: float, utr: str = "") -> tu
             return False, f"Verify check failed: {e}"
 
     return _call()
+
+
+def _is_session_auth_error(exc: Exception) -> bool:
+    if isinstance(exc, (AuthKeyUnregistered, AuthKeyDuplicated, SessionRevoked)):
+        return True
+    msg = str(exc or "").upper()
+    return any(
+        token in msg
+        for token in (
+            "AUTH_KEY_UNREGISTERED",
+            "AUTH_KEY_DUPLICATED",
+            "SESSION_REVOKED",
+            "USER_DEACTIVATED",
+        )
+    )
+
+
+def _get_session_meta(stock_id: str) -> dict:
+    return SESSION_META.setdefault(
+        str(stock_id),
+        {"revoked": False, "returned_to_owner": False},
+    )
+
+
+async def notify_owner_account_info(stock_id: str, acc_doc: dict, buyer_id: int, reason: str):
+    if not Config.ADMIN_ID:
+        return
+    pw_2fa = ""
+    try:
+        pw_2fa = decrypt_text(acc_doc.get("encrypted_2fa", ""))
+    except Exception:
+        pw_2fa = ""
+
+    lines = [
+        f"{pe(EMOJI_ADMIN, '🔐')} <b>Account Info — Owner Alert</b>\n",
+        f"• <b>Reason:</b> <code>{reason}</code>",
+        f"• <b>Stock ID:</b> <code>{stock_id}</code>",
+        f"• <b>Phone:</b> <code>{acc_doc.get('phone', '')}</code>",
+        f"• <b>Category:</b> <code>{acc_doc.get('category_title', '')}</code>",
+        f"• <b>Buyer ID:</b> <code>{buyer_id}</code>",
+    ]
+    if pw_2fa:
+        lines.append(f"• <b>2FA Password:</b> <code>{pw_2fa}</code>")
+
+    await send_styled_message(
+        int(Config.ADMIN_ID),
+        "\n".join(lines),
+        [
+            [make_btn("Take Back Account", data=f"owner:takeback:{stock_id}", emoji_id=EMOJI_ADMIN, green=True)],
+            [make_btn("View Devices", data=f"devlist:{stock_id}", emoji_id=EMOJI_OTP, green=True)],
+        ],
+    )
 
 
 def get_support_link() -> str:
@@ -379,12 +436,16 @@ def payment_action_keyboard() -> list[list[dict]]:
     ]
 
 
-def account_manage_keyboard(stock_id: str) -> list[list[dict]]:
-    return [
+def account_manage_keyboard(stock_id: str, user_id: int = 0) -> list[list[dict]]:
+    rows = [
         [make_btn("Get OTP", data=f"getotp:{stock_id}", emoji_id=EMOJI_OTP, green=True)],
         [make_btn("Devices / Logout", data=f"devlist:{stock_id}", emoji_id=EMOJI_ADMIN, green=True)],
-        [make_btn("Menu", data="home", emoji_id=EMOJI_BACK, green=True)],
+        [make_btn("Logout Account", data=f"acclogout:{stock_id}", emoji_id=EMOJI_NO, green=True)],
     ]
+    if is_owner(user_id):
+        rows.append([make_btn("Take Back to Owner", data=f"owner:takeback:{stock_id}", emoji_id=EMOJI_ADMIN, green=True)])
+    rows.append([make_btn("Menu", data="home", emoji_id=EMOJI_BACK, green=True)])
+    return rows
 
 
 def build_purchase_success_text(
@@ -434,7 +495,7 @@ async def fetch_latest_otp_and_2fa(stock_doc: dict):
     await user_client.start()
     try:
         otp_code = None
-        async for msg in user_client.get_chat_history(777000, limit=6):
+        async for msg in user_client.get_chat_history(777000, limit=8):
             txt = msg.text or msg.caption or ""
             if txt:
                 m = re.search(r"\b(\d{5})\b", txt)
@@ -443,7 +504,10 @@ async def fetch_latest_otp_and_2fa(stock_doc: dict):
                     break
         return otp_code, password_2fa
     finally:
-        await user_client.stop()
+        try:
+            await user_client.stop()
+        except Exception:
+            pass
 
 
 async def resend_login_otp_for_account(stock_doc: dict) -> str:
@@ -464,7 +528,10 @@ async def resend_login_otp_for_account(stock_doc: dict) -> str:
         await user_client.send_code(phone)
         return phone
     finally:
-        await user_client.stop()
+        try:
+            await user_client.stop()
+        except Exception:
+            pass
 
 
 def _format_device_name(auth) -> str:
@@ -506,7 +573,10 @@ async def list_account_devices(stock_doc: dict) -> list[dict]:
             )
         return devices
     finally:
-        await user_client.stop()
+        try:
+            await user_client.stop()
+        except Exception:
+            pass
 
 
 async def terminate_account_device(stock_doc: dict, auth_hash: int) -> bool:
@@ -526,7 +596,30 @@ async def terminate_account_device(stock_doc: dict, auth_hash: int) -> bool:
         )
         return bool(result)
     finally:
-        await user_client.stop()
+        try:
+            await user_client.stop()
+        except Exception:
+            pass
+
+
+async def log_out_account_session(stock_doc: dict):
+    session_str = decrypt_text(stock_doc["encrypted_session"])
+    user_client = Client(
+        name="logout_session_client",
+        api_id=Config.API_ID,
+        api_hash=Config.API_HASH,
+        session_string=session_str,
+        in_memory=True,
+        no_updates=True,
+    )
+    await user_client.start()
+    try:
+        await user_client.log_out()
+    finally:
+        try:
+            await user_client.stop()
+        except Exception:
+            pass
 
 
 def _group_stock_by_category_and_price(items: list[dict]) -> list[dict]:
@@ -895,7 +988,14 @@ async def cb_router(_, query):
             return
         amt = float(ust["amount"])
         await query.answer("Checking payment status...")
-        verified_ok, info = await asyncio.to_thread(_verify_payment_via_bridge, uid, amt, "")
+        verified_ok = False
+        info = ""
+        for _ in range(3):
+            verified_ok, info = await asyncio.to_thread(_verify_payment_via_bridge, uid, amt, "")
+            if verified_ok:
+                break
+            await asyncio.sleep(1.5)
+
         if verified_ok:
             USER_STATE.pop(uid, None)
             add_balance(uid, amt)
@@ -1109,7 +1209,7 @@ async def cb_router(_, query):
                 new_balance_label=new_bal_str,
                 remaining_stock=remaining_same_group,
             ),
-            account_manage_keyboard(sid),
+            account_manage_keyboard(sid, uid),
         )
         await query.answer()
 
@@ -1160,7 +1260,7 @@ async def cb_router(_, query):
                 paid_label=paid_label,
                 new_balance_label=f"₹{float(u.get('balance', 0.0)):.2f}",
             ),
-            account_manage_keyboard(stock_id),
+            account_manage_keyboard(stock_id, uid),
         )
         await query.answer()
 
@@ -1171,18 +1271,36 @@ async def cb_router(_, query):
             await query.answer("Access denied", show_alert=True)
             return
 
+        meta = _get_session_meta(stock_id)
+        if meta.get("revoked"):
+            await send_styled_message(
+                chat_id,
+                f"{pe(EMOJI_NO, '🔒')} Is account ka session logout/expire ho chuka hai.",
+                [[make_btn("Back", data=f"accpanel:{stock_id}", emoji_id=EMOJI_BACK, green=True)]],
+            )
+            await query.answer()
+            return
+
         await query.answer("Fetching OTP...")
         try:
             otp_code, pw_2fa = await fetch_latest_otp_and_2fa(acc)
         except Exception as e:
-            await send_styled_message(
-                chat_id,
-                f"{pe(EMOJI_NO, '❌')} Error: <code>{e}</code>",
-                [
-                    [make_btn("Resend / New OTP", data=f"resendotp:{stock_id}", emoji_id=EMOJI_OTP, green=True)],
-                    [make_btn("Back", data=f"accpanel:{stock_id}", emoji_id=EMOJI_BACK, green=True)],
-                ],
-            )
+            if _is_session_auth_error(e):
+                meta["revoked"] = True
+                await send_styled_message(
+                    chat_id,
+                    f"{pe(EMOJI_NO, '🔒')} Session expire/logout ho chuki hai — ab OTP nahi aayega.",
+                    [[make_btn("Back", data=f"accpanel:{stock_id}", emoji_id=EMOJI_BACK, green=True)]],
+                )
+            else:
+                await send_styled_message(
+                    chat_id,
+                    f"{pe(EMOJI_NO, '❌')} Error: <code>{e}</code>",
+                    [
+                        [make_btn("Resend / New OTP", data=f"resendotp:{stock_id}", emoji_id=EMOJI_OTP, green=True)],
+                        [make_btn("Back", data=f"accpanel:{stock_id}", emoji_id=EMOJI_BACK, green=True)],
+                    ],
+                )
             return
 
         lines = [
@@ -1211,15 +1329,33 @@ async def cb_router(_, query):
             await query.answer("Access denied", show_alert=True)
             return
 
+        meta = _get_session_meta(stock_id)
+        if meta.get("revoked"):
+            await send_styled_message(
+                chat_id,
+                f"{pe(EMOJI_NO, '🔒')} Is account ka session logout/expire ho chuka hai.",
+                [[make_btn("Back", data=f"accpanel:{stock_id}", emoji_id=EMOJI_BACK, green=True)]],
+            )
+            await query.answer()
+            return
+
         await query.answer("Sending fresh OTP...")
         try:
             sent_phone = await resend_login_otp_for_account(acc)
         except Exception as e:
-            await send_styled_message(
-                chat_id,
-                f"{pe(EMOJI_NO, '❌')} Error: <code>{e}</code>",
-                [[make_btn("Back", data=f"accpanel:{stock_id}", emoji_id=EMOJI_BACK, green=True)]],
-            )
+            if _is_session_auth_error(e):
+                meta["revoked"] = True
+                await send_styled_message(
+                    chat_id,
+                    f"{pe(EMOJI_NO, '🔒')} Session expire/logout ho chuki hai — ab naya OTP nahi bheja ja sakta.",
+                    [[make_btn("Back", data=f"accpanel:{stock_id}", emoji_id=EMOJI_BACK, green=True)]],
+                )
+            else:
+                await send_styled_message(
+                    chat_id,
+                    f"{pe(EMOJI_NO, '❌')} Error: <code>{e}</code>",
+                    [[make_btn("Back", data=f"accpanel:{stock_id}", emoji_id=EMOJI_BACK, green=True)]],
+                )
             return
 
         await send_styled_message(
@@ -1231,6 +1367,48 @@ async def cb_router(_, query):
             ],
         )
 
+    elif data.startswith("acclogout:"):
+        stock_id = data.split(":", 1)[1]
+        acc = get_stock_by_id(stock_id)
+        if not acc or (acc.get("buyer_id") != uid and not is_owner(uid)):
+            await query.answer("Access denied", show_alert=True)
+            return
+
+        meta = _get_session_meta(stock_id)
+        await query.answer("Logging out...")
+        try:
+            await log_out_account_session(acc)
+        except Exception:
+            pass
+        meta["revoked"] = True
+        await send_styled_message(
+            chat_id,
+            f"{pe(EMOJI_OK, '✅')} Account logout ho gaya aur session expire kar diya gaya hai.",
+            [[make_btn("Menu", data="home", emoji_id=EMOJI_BACK, green=True)]],
+        )
+
+    elif data.startswith("owner:takeback:") and is_owner(uid):
+        stock_id = data.split(":", 2)[2]
+        acc = get_stock_by_id(stock_id)
+        if not acc:
+            await query.answer("Account not found", show_alert=True)
+            return
+
+        meta = _get_session_meta(stock_id)
+        meta["returned_to_owner"] = True
+        await query.answer("Sending account info to owner...")
+        await notify_owner_account_info(
+            stock_id=stock_id,
+            acc_doc=acc,
+            buyer_id=int(acc.get("buyer_id") or 0),
+            reason="Owner Take Back / Account Info Requested",
+        )
+        await send_styled_message(
+            chat_id,
+            f"{pe(EMOJI_OK, '✅')} Account <code>{acc['phone']}</code> ki details owner ko bhej di gayi hain.",
+            [[make_btn("Back", data=f"accpanel:{stock_id}", emoji_id=EMOJI_BACK, green=True)]],
+        )
+
     elif data.startswith("devlist:"):
         stock_id = data.split(":", 1)[1]
         acc = get_stock_by_id(stock_id)
@@ -1238,15 +1416,40 @@ async def cb_router(_, query):
             await query.answer("Access denied", show_alert=True)
             return
 
+        meta = _get_session_meta(stock_id)
+        if meta.get("revoked"):
+            await send_styled_message(
+                chat_id,
+                f"{pe(EMOJI_NO, '🔒')} Is account ka session logout/expire ho chuka hai.",
+                [[make_btn("Back", data=f"accpanel:{stock_id}", emoji_id=EMOJI_BACK, green=True)]],
+            )
+            await query.answer()
+            return
+
         await query.answer("Loading devices...")
         try:
             devices = await list_account_devices(acc)
         except Exception as e:
-            await send_styled_message(
-                chat_id,
-                f"{pe(EMOJI_NO, '❌')} Error: <code>{e}</code>",
-                [[make_btn("Back", data=f"accpanel:{stock_id}", emoji_id=EMOJI_BACK, green=True)]],
-            )
+            if _is_session_auth_error(e):
+                meta["revoked"] = True
+                if not is_owner(uid) and not meta.get("returned_to_owner"):
+                    await notify_owner_account_info(
+                        stock_id=stock_id,
+                        acc_doc=acc,
+                        buyer_id=uid,
+                        reason="Session Revoked / Logged Out Without Owner Return",
+                    )
+                await send_styled_message(
+                    chat_id,
+                    f"{pe(EMOJI_NO, '🔒')} Session logout/expire ho chuki hai.",
+                    [[make_btn("Back", data=f"accpanel:{stock_id}", emoji_id=EMOJI_BACK, green=True)]],
+                )
+            else:
+                await send_styled_message(
+                    chat_id,
+                    f"{pe(EMOJI_NO, '❌')} Error: <code>{e}</code>",
+                    [[make_btn("Back", data=f"accpanel:{stock_id}", emoji_id=EMOJI_BACK, green=True)]],
+                )
             return
 
         if not devices:
