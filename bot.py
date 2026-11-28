@@ -47,37 +47,14 @@ app = Client(
 USER_STATE = {}
 ADMIN_STATE = {}
 
-# ================= CUSTOM PREMIUM EMOJI IDs =================
-EMOJI_MAIN = "5445284980978621387"
-EMOJI_SHOP = "4918203446202467778"
-EMOJI_WALLET = "5258011929993026890"
-EMOJI_DEPOSIT = "5231200819986047254"
-EMOJI_ORDERS = "5447298551841322535"
-EMOJI_SUPPORT = "5116275208906343429"
-EMOJI_ADMIN = "5316727448644103237"
-EMOJI_PRICE = "5341715473882955310"
-EMOJI_OTP = "5260687681733533075"
-EMOJI_BACK = "5447651546613449378"
-EMOJI_OK = "5206607081334906820"
-EMOJI_NO = "5465665476971471368"
-
-
-def pe(emoji_id: str, fallback: str = "✦") -> str:
-    eid = str(emoji_id or EMOJI_MAIN).strip()
-    return f'<tg-emoji emoji-id="{eid}">{fallback}</tg-emoji>'
-
 
 def make_btn(
     text: str,
     data: str | None = None,
     url: str | None = None,
-    emoji_id: str = EMOJI_MAIN,
     green: bool = True,
 ) -> dict:
-    item = {
-        "text": text,
-        "icon_custom_emoji_id": str(emoji_id or EMOJI_MAIN).strip(),
-    }
+    item = {"text": text}
     if url:
         item["url"] = url
     elif data:
@@ -114,25 +91,6 @@ def _post_tg(method: str, payload: dict) -> bool:
     markup_obj = payload.get("reply_markup")
     rows = markup_obj.get("inline_keyboard", []) if isinstance(markup_obj, dict) else []
 
-    styled_rows = []
-    for row in rows:
-        new_row = []
-        for b in row:
-            nb = {"text": b["text"]}
-            if "url" in b:
-                nb["url"] = b["url"]
-            elif "callback_data" in b:
-                nb["callback_data"] = b["callback_data"]
-            if "style" in b:
-                nb["style"] = b["style"]
-            new_row.append(nb)
-        styled_rows.append(new_row)
-
-    p2 = dict(payload)
-    p2["reply_markup"] = {"inline_keyboard": styled_rows}
-    if _http_post_json(url, p2):
-        return True
-
     plain_rows = []
     for row in rows:
         new_row = []
@@ -142,11 +100,12 @@ def _post_tg(method: str, payload: dict) -> bool:
                 nb["url"] = b["url"]
             elif "callback_data" in b:
                 nb["callback_data"] = b["callback_data"]
-            plain_rows.append(new_row)
+            new_row.append(nb)
+        plain_rows.append(new_row)
 
-    p3 = dict(payload)
-    p3["reply_markup"] = {"inline_keyboard": plain_rows}
-    return _http_post_json(url, p3)
+    p2 = dict(payload)
+    p2["reply_markup"] = {"inline_keyboard": plain_rows}
+    return _http_post_json(url, p2)
 
 
 async def send_styled_message(chat_id: int, text: str, rows: list[list[dict]] | None = None):
@@ -236,26 +195,26 @@ def get_support_link() -> str:
 
 def home_keyboard(user_id: int) -> list[list[dict]]:
     rows = [
-        [make_btn("Purchase Accounts", data="shop:list", emoji_id=EMOJI_SHOP, green=True)],
+        [make_btn("🛒 Purchase Accounts", data="shop:list", green=True)],
         [
-            make_btn("My Wallet", data="wallet:info", emoji_id=EMOJI_WALLET, green=True),
-            make_btn("Deposit", data="deposit:start", emoji_id=EMOJI_DEPOSIT, green=True),
+            make_btn("💼 My Wallet", data="wallet:info", green=True),
+            make_btn("💳 Deposit", data="deposit:start", green=True),
         ],
         [
-            make_btn("My Orders", data="orders:list", emoji_id=EMOJI_ORDERS, green=True),
-            make_btn("Support", url=get_support_link(), emoji_id=EMOJI_SUPPORT, green=True),
+            make_btn("📦 My Orders", data="orders:list", green=True),
+            make_btn("💬 Support", url=get_support_link(), green=True),
         ],
     ]
     if user_id == Config.ADMIN_ID:
-        rows.append([make_btn("Admin Control", data="admin:panel", emoji_id=EMOJI_ADMIN, green=True)])
+        rows.append([make_btn("🛠 Admin Control", data="admin:panel", green=True)])
     return rows
 
 
 def admin_panel_keyboard() -> list[list[dict]]:
     return [
-        [make_btn("Add Account Stock", data="admin:add_start", emoji_id=EMOJI_ADMIN, green=True)],
-        [make_btn("Set Price (Per Account)", data="admin:price_list", emoji_id=EMOJI_PRICE, green=True)],
-        [make_btn("Back to Menu", data="home", emoji_id=EMOJI_BACK, green=True)],
+        [make_btn("➕ Add Account Stock", data="admin:add_start", green=True)],
+        [make_btn("💰 Set Price (Per Account)", data="admin:price_list", green=True)],
+        [make_btn("⬅️ Back to Menu", data="home", green=True)],
     ]
 
 
@@ -305,10 +264,10 @@ async def start_cmd(_, message):
     user_doc = get_or_create_user(uid, message.from_user.first_name or "User")
     await send_styled_message(
         message.chat.id,
-        f"{pe(EMOJI_MAIN, '🏠')} <b>Welcome, {user_doc.get('name')}</b>\n\n"
-        f"{pe(EMOJI_SHOP, '🛒')} Browse verified Telegram accounts with instant delivery.\n"
-        f"{pe(EMOJI_WALLET, '💰')} <b>Wallet Balance:</b> <code>₹{user_doc.get('balance', 0.0):.2f}</code>\n\n"
-        f"{pe(EMOJI_MAIN, '✦')} Select an option below:",
+        f"🏠 <b>Welcome, {user_doc.get('name')}</b>\n\n"
+        f"Browse verified Telegram accounts with instant delivery.\n"
+        f"💰 <b>Wallet Balance:</b> <code>₹{user_doc.get('balance', 0.0):.2f}</code>\n\n"
+        "Select an option below:",
         home_keyboard(uid),
     )
 
@@ -320,7 +279,7 @@ async def cancel_cmd(_, message):
     USER_STATE.pop(uid, None)
     await send_styled_message(
         message.chat.id,
-        f"{pe(EMOJI_NO, '❌')} Cancelled.",
+        "❌ Cancelled.",
         home_keyboard(uid),
     )
 
@@ -342,7 +301,7 @@ async def text_router(_, message):
                 if new_price < 0:
                     raise ValueError()
             except ValueError:
-                await send_styled_message(message.chat.id, f"{pe(EMOJI_NO, '❌')} Valid price daalein (jaise <code>45</code> ya <code>99.5</code>):")
+                await send_styled_message(message.chat.id, "❌ Valid price daalein (jaise <code>45</code> ya <code>99.5</code>):")
                 return
 
             sid = st["target_stock_id"]
@@ -351,13 +310,13 @@ async def text_router(_, message):
             if ok:
                 await send_styled_message(
                     message.chat.id,
-                    f"{pe(EMOJI_OK, '✅')} Account price update ho gaya: <b>₹{new_price:.2f}</b>",
+                    f"✅ Account price update ho gaya: <b>₹{new_price:.2f}</b>",
                     admin_panel_keyboard(),
                 )
             else:
                 await send_styled_message(
                     message.chat.id,
-                    f"{pe(EMOJI_NO, '❌')} Price update nahi ho paya.",
+                    "❌ Price update nahi ho paya.",
                     admin_panel_keyboard(),
                 )
             return
@@ -365,30 +324,30 @@ async def text_router(_, message):
         if step == "country":
             st["country"] = txt
             st["step"] = "category"
-            await send_styled_message(message.chat.id, f"{pe(EMOJI_ADMIN, '🏷')} <b>Category / Title</b> bhejein (jaise <code>India Fresh</code> ya <code>USA Aged</code>):")
+            await send_styled_message(message.chat.id, "🏷 <b>Category / Title</b> bhejein (jaise <code>India Fresh</code> ya <code>USA Aged</code>):")
             return
 
         if step == "category":
             st["category"] = txt
             st["step"] = "price"
-            await send_styled_message(message.chat.id, f"{pe(EMOJI_PRICE, '💵')} Is account ka <b>Price (₹)</b> bhejein (jaise <code>48</code>):")
+            await send_styled_message(message.chat.id, "💵 Is account ka <b>Price (₹)</b> bhejein (jaise <code>48</code>):")
             return
 
         if step == "price":
             try:
                 st["price"] = float(txt)
             except ValueError:
-                await send_styled_message(message.chat.id, f"{pe(EMOJI_NO, '❌')} Sahi number me price bhejein (jaise <code>48</code>):")
+                await send_styled_message(message.chat.id, "❌ Sahi number me price bhejein (jaise <code>48</code>):")
                 return
             st["step"] = "phone"
-            await send_styled_message(message.chat.id, f"{pe(EMOJI_MAIN, '📱')} Account ka <b>Phone Number</b> bhejein (<code>+91...</code>):")
+            await send_styled_message(message.chat.id, "📱 Account ka <b>Phone Number</b> bhejein (<code>+91...</code>):")
             return
 
         if step == "phone":
             phone = re.sub(r"[\s\-()]", "", txt)
             if not phone.startswith("+"):
                 phone = f"+{phone}"
-            m = await message.reply_text(f"{pe(EMOJI_OTP, '📲')} OTP bhej raha hoon...")
+            m = await message.reply_text("📲 OTP bhej raha hoon...")
             client = Client(
                 name=f"stock_login_{uid}_{phone}",
                 api_id=Config.API_ID,
@@ -400,38 +359,38 @@ async def text_router(_, message):
                 sent = await client.send_code(phone)
             except PhoneNumberInvalid:
                 await cleanup_admin_client(uid)
-                await edit_styled_message(message.chat.id, m.id, f"{pe(EMOJI_NO, '❌')} Invalid phone number.", admin_panel_keyboard())
+                await edit_styled_message(message.chat.id, m.id, "❌ Invalid phone number.", admin_panel_keyboard())
                 return
             except Exception as e:
                 await cleanup_admin_client(uid)
-                await edit_styled_message(message.chat.id, m.id, f"{pe(EMOJI_NO, '❌')} Error: <code>{e}</code>", admin_panel_keyboard())
+                await edit_styled_message(message.chat.id, m.id, f"❌ Error: <code>{e}</code>", admin_panel_keyboard())
                 return
             st["client"] = client
             st["phone"] = phone
             st["hash"] = sent.phone_code_hash
             st["step"] = "otp"
-            await edit_styled_message(message.chat.id, m.id, f"{pe(EMOJI_OTP, '✉️')} <code>{phone}</code> par OTP bheja gaya. <b>OTP</b> bhejein:")
+            await edit_styled_message(message.chat.id, m.id, f"✉️ <code>{phone}</code> par OTP bheja gaya. <b>OTP</b> bhejein:")
             return
 
         if step == "otp":
             otp = re.sub(r"\s+", "", txt)
-            m = await message.reply_text(f"{pe(EMOJI_OTP, '🔐')} OTP verify kar raha hoon...")
+            m = await message.reply_text("🔐 OTP verify kar raha hoon...")
             try:
                 await st["client"].sign_in(st["phone"], st["hash"], otp)
             except PhoneCodeInvalid:
-                await edit_styled_message(message.chat.id, m.id, f"{pe(EMOJI_NO, '❌')} Galat OTP. Dobara bhejein:")
+                await edit_styled_message(message.chat.id, m.id, "❌ Galat OTP. Dobara bhejein:")
                 return
             except PhoneCodeExpired:
                 await cleanup_admin_client(uid)
-                await edit_styled_message(message.chat.id, m.id, f"{pe(EMOJI_NO, '⌛')} OTP expire ho gaya.", admin_panel_keyboard())
+                await edit_styled_message(message.chat.id, m.id, "⌛ OTP expire ho gaya.", admin_panel_keyboard())
                 return
             except SessionPasswordNeeded:
                 st["step"] = "2fa"
-                await edit_styled_message(message.chat.id, m.id, f"{pe(EMOJI_ADMIN, '🔑')} Is account par <b>2FA Password</b> laga hai. Password bhejein:")
+                await edit_styled_message(message.chat.id, m.id, "🔑 Is account par <b>2FA Password</b> laga hai. Password bhejein:")
                 return
             except Exception as e:
                 await cleanup_admin_client(uid)
-                await edit_styled_message(message.chat.id, m.id, f"{pe(EMOJI_NO, '❌')} Login error: <code>{e}</code>", admin_panel_keyboard())
+                await edit_styled_message(message.chat.id, m.id, f"❌ Login error: <code>{e}</code>", admin_panel_keyboard())
                 return
 
             me = await st["client"].get_me()
@@ -450,24 +409,21 @@ async def text_router(_, message):
             await edit_styled_message(
                 message.chat.id,
                 m.id,
-                f"{pe(EMOJI_OK, '✅')} <b>Stock Added!</b>\n"
-                f"• Phone: <code>{final_phone}</code>\n"
-                f"• Price: <code>₹{st['price']:.2f}</code>\n"
-                f"• ID: <code>{sid}</code>",
+                f"✅ <b>Stock Added!</b>\n• Phone: <code>{final_phone}</code>\n• Price: <code>₹{st['price']:.2f}</code>\n• ID: <code>{sid}</code>",
                 admin_panel_keyboard(),
             )
             return
 
         if step == "2fa":
             pw = txt
-            m = await message.reply_text(f"{pe(EMOJI_ADMIN, '🔑')} 2FA check aur stock save kar raha hoon...")
+            m = await message.reply_text("🔑 2FA check aur stock save kar raha hoon...")
             try:
                 await st["client"].check_password(pw)
                 me = await st["client"].get_me()
                 s_str = await st["client"].export_session_string()
                 final_phone = me.phone_number or st["phone"]
             except Exception as e:
-                await edit_styled_message(message.chat.id, m.id, f"{pe(EMOJI_NO, '❌')} 2FA error: <code>{e}</code>\nDobara password bhejein:")
+                await edit_styled_message(message.chat.id, m.id, f"❌ 2FA error: <code>{e}</code>\nDobara password bhejein:")
                 return
             finally:
                 await cleanup_admin_client(uid)
@@ -484,10 +440,7 @@ async def text_router(_, message):
             await edit_styled_message(
                 message.chat.id,
                 m.id,
-                f"{pe(EMOJI_OK, '✅')} <b>Stock + 2FA Saved!</b>\n"
-                f"• Phone: <code>{final_phone}</code>\n"
-                f"• Price: <code>₹{st['price']:.2f}</code>\n"
-                f"• ID: <code>{sid}</code>",
+                f"✅ <b>Stock + 2FA Saved!</b>\n• Phone: <code>{final_phone}</code>\n• Price: <code>₹{st['price']:.2f}</code>\n• ID: <code>{sid}</code>",
                 admin_panel_keyboard(),
             )
             return
@@ -500,7 +453,7 @@ async def text_router(_, message):
                 if amt <= 0:
                     raise ValueError()
             except ValueError:
-                await send_styled_message(message.chat.id, f"{pe(EMOJI_NO, '❌')} Valid amount bhejein (jaise <code>50</code>):")
+                await send_styled_message(message.chat.id, "❌ Valid amount bhejein (jaise <code>50</code>):")
                 return
 
             ust["amount"] = amt
@@ -509,13 +462,13 @@ async def text_router(_, message):
             await send_styled_photo(
                 message.chat.id,
                 qr_img,
-                f"{pe(EMOJI_DEPOSIT, '💳')} <b>QR Payment — ₹{amt:.2f}</b>\n\n"
+                f"💳 <b>QR Payment — ₹{amt:.2f}</b>\n\n"
                 f"• <b>UPI ID:</b> <code>{Config.UPI_ID}</code>\n"
                 f"• <b>Amount:</b> <code>₹{amt:.2f}</code>\n\n"
                 "QR scan karke payment karein aur neeche <b>Enter UTR</b> button dabayein.",
                 [
-                    [make_btn("Enter UTR", data="utr:enter", emoji_id=EMOJI_DEPOSIT, green=True)],
-                    [make_btn("Back to Menu", data="home", emoji_id=EMOJI_BACK, green=True)],
+                    [make_btn("✍️ Enter UTR", data="utr:enter", green=True)],
+                    [make_btn("⬅️ Back to Menu", data="home", green=True)],
                 ],
             )
             return
@@ -527,11 +480,11 @@ async def text_router(_, message):
             if not re.fullmatch(r"\d{12}", utr):
                 await send_styled_message(
                     message.chat.id,
-                    f"{pe(EMOJI_NO, '❌')} <b>UTR Declined:</b> Valid <b>12-digit UTR</b> number daalein.\n"
+                    "❌ <b>UTR Declined:</b> Valid <b>12-digit UTR</b> number daalein.\n"
                     "Dobara try karne ke liye <b>Enter UTR</b> dabayein:",
                     [
-                        [make_btn("Enter UTR", data="utr:enter", emoji_id=EMOJI_DEPOSIT, green=True)],
-                        [make_btn("Back to Menu", data="home", emoji_id=EMOJI_BACK, green=True)],
+                        [make_btn("✍️ Enter UTR", data="utr:enter", green=True)],
+                        [make_btn("⬅️ Back to Menu", data="home", green=True)],
                     ],
                 )
                 return
@@ -540,7 +493,7 @@ async def text_router(_, message):
                 USER_STATE.pop(uid, None)
                 await send_styled_message(
                     message.chat.id,
-                    f"{pe(EMOJI_NO, '❌')} <b>UTR Declined:</b> Active QR payment session nahi mila. Pehle Deposit start karein.",
+                    "❌ <b>UTR Declined:</b> Active QR payment session nahi mila. Pehle Deposit start karein.",
                     home_keyboard(uid),
                 )
                 return
@@ -550,14 +503,14 @@ async def text_router(_, message):
             if status != "ok":
                 await send_styled_message(
                     message.chat.id,
-                    f"{pe(EMOJI_NO, '❌')} <b>UTR Declined:</b> UTR <code>{utr}</code> pehle se use/submit ho chuka hai. Ek UTR sirf ek baar kaam karega.",
+                    f"❌ <b>UTR Declined:</b> UTR <code>{utr}</code> pehle se use/submit ho chuka hai. Ek UTR sirf ek baar kaam karega.",
                     home_keyboard(uid),
                 )
                 return
 
             await send_styled_message(
                 message.chat.id,
-                f"{pe(EMOJI_OK, '✅')} <b>UTR Accepted for Verification (One-Time Lock Active)</b>\n\n"
+                f"✅ <b>UTR Accepted for Verification (One-Time Lock Active)</b>\n\n"
                 f"• <b>UTR:</b> <code>{utr}</code>\n"
                 f"• <b>Amount:</b> <code>₹{float(amt):.2f}</code>\n"
                 f"• <b>UPI ID:</b> <code>{Config.UPI_ID}</code>\n\n"
@@ -567,15 +520,15 @@ async def text_router(_, message):
             if Config.ADMIN_ID:
                 await send_styled_message(
                     Config.ADMIN_ID,
-                    f"{pe(EMOJI_DEPOSIT, '🧾')} <b>New UTR Verification Request</b>\n"
+                    f"🧾 <b>New UTR Verification Request</b>\n"
                     f"• User: <code>{uid}</code>\n"
                     f"• UTR: <code>{utr}</code>\n"
                     f"• Amount: <code>₹{float(amt):.2f}</code>\n"
                     f"• UPI ID: <code>{Config.UPI_ID}</code>",
                     [
                         [
-                            make_btn("Approve UTR", data=f"utr:ok:{utr_id}", emoji_id=EMOJI_OK, green=True),
-                            make_btn("Decline UTR", data=f"utr:no:{utr_id}", emoji_id=EMOJI_NO, green=True),
+                            make_btn("✅ Approve UTR", data=f"utr:ok:{utr_id}", green=True),
+                            make_btn("❌ Decline UTR", data=f"utr:no:{utr_id}", green=True),
                         ]
                     ],
                 )
@@ -594,7 +547,7 @@ async def cb_router(_, query):
         await edit_styled_message(
             chat_id,
             msg_id,
-            f"{pe(EMOJI_MAIN, '🏠')} <b>{Config.STORE_NAME}</b>\n{pe(EMOJI_WALLET, '💰')} <b>Wallet Balance:</b> <code>₹{u.get('balance', 0.0):.2f}</code>",
+            f"🏠 <b>{Config.STORE_NAME}</b>\n💰 <b>Wallet Balance:</b> <code>₹{u.get('balance', 0.0):.2f}</code>",
             home_keyboard(uid),
         )
         await query.answer()
@@ -607,7 +560,7 @@ async def cb_router(_, query):
         ust["step"] = "await_utr"
         await send_styled_message(
             chat_id,
-            f"{pe(EMOJI_DEPOSIT, '✍️')} <b>Enter UTR (<code>₹{float(ust['amount']):.2f}</code>)</b>\n\n"
+            f"✍️ <b>Enter UTR (<code>₹{float(ust['amount']):.2f}</code>)</b>\n\n"
             f"Apne <code>{Config.UPI_ID}</code> payment ka <b>12-digit UTR</b> bhejein (ye UTR sirf ek baar kaam karega):",
         )
         await query.answer()
@@ -616,7 +569,7 @@ async def cb_router(_, query):
         await edit_styled_message(
             chat_id,
             msg_id,
-            f"{pe(EMOJI_ADMIN, '🛠')} <b>Admin Control Panel</b>\nYahan se stock add karein ya kisi bhi account ki alag price set karein:",
+            "🛠 <b>Admin Control Panel</b>\nYahan se stock add karein ya kisi bhi account ki alag price set karein:",
             admin_panel_keyboard(),
         )
         await query.answer()
@@ -627,7 +580,7 @@ async def cb_router(_, query):
             await edit_styled_message(
                 chat_id,
                 msg_id,
-                f"{pe(EMOJI_NO, '📭')} Abhi koi available account stock me nahi hai.",
+                "📭 Abhi koi available account stock me nahi hai.",
                 admin_panel_keyboard(),
             )
             await query.answer()
@@ -637,12 +590,12 @@ async def cb_router(_, query):
         for it in items:
             sid = str(it["_id"])
             label = f"₹{float(it['price']):.0f} | {it['country']} | {it['phone']}"
-            rows.append([make_btn(label, data=f"admin:setprice:{sid}", emoji_id=EMOJI_PRICE, green=True)])
-        rows.append([make_btn("Back", data="admin:panel", emoji_id=EMOJI_BACK, green=True)])
+            rows.append([make_btn(label, data=f"admin:setprice:{sid}", green=True)])
+        rows.append([make_btn("⬅️ Back", data="admin:panel", green=True)])
         await edit_styled_message(
             chat_id,
             msg_id,
-            f"{pe(EMOJI_PRICE, '💰')} <b>Select Account to Set Custom Price:</b>",
+            "💰 <b>Select Account to Set Custom Price:</b>",
             rows,
         )
         await query.answer()
@@ -657,7 +610,7 @@ async def cb_router(_, query):
         await edit_styled_message(
             chat_id,
             msg_id,
-            f"{pe(EMOJI_PRICE, '💰')} <b>Set Price for Account</b>\n\n"
+            f"💰 <b>Set Price for Account</b>\n\n"
             f"• <b>Phone:</b> <code>{acc['phone']}</code>\n"
             f"• <b>Country/Type:</b> <code>{acc['country']} | {acc['category_title']}</code>\n"
             f"• <b>Current Price:</b> <code>₹{float(acc['price']):.2f}</code>\n\n"
@@ -670,10 +623,10 @@ async def cb_router(_, query):
         await edit_styled_message(
             chat_id,
             msg_id,
-            f"{pe(EMOJI_WALLET, '💼')} <b>My Wallet</b>\n• Balance: <code>₹{u.get('balance', 0.0):.2f}</code>",
+            f"💼 <b>My Wallet</b>\n• Balance: <code>₹{u.get('balance', 0.0):.2f}</code>",
             [
-                [make_btn("Deposit", data="deposit:start", emoji_id=EMOJI_DEPOSIT, green=True)],
-                [make_btn("Back", data="home", emoji_id=EMOJI_BACK, green=True)],
+                [make_btn("💳 Deposit", data="deposit:start", green=True)],
+                [make_btn("⬅️ Back", data="home", green=True)],
             ],
         )
         await query.answer()
@@ -683,8 +636,8 @@ async def cb_router(_, query):
         await edit_styled_message(
             chat_id,
             msg_id,
-            f"{pe(EMOJI_DEPOSIT, '💳')} <b>Deposit Balance</b>\nKitna amount (<code>₹</code>) add karna hai? Number bhejein (jaise <code>50</code>):",
-            [[make_btn("Back", data="home", emoji_id=EMOJI_BACK, green=True)]],
+            "💳 <b>Deposit Balance</b>\nKitna amount (<code>₹</code>) add karna hai? Number bhejein (jaise <code>50</code>):",
+            [[make_btn("⬅️ Back", data="home", green=True)]],
         )
         await query.answer()
 
@@ -694,8 +647,8 @@ async def cb_router(_, query):
             await edit_styled_message(
                 chat_id,
                 msg_id,
-                f"{pe(EMOJI_NO, '📭')} Abhi stock me koi account available nahi hai.",
-                [[make_btn("Back", data="home", emoji_id=EMOJI_BACK, green=True)]],
+                "📭 Abhi stock me koi account available nahi hai.",
+                [[make_btn("⬅️ Back", data="home", green=True)]],
             )
             await query.answer()
             return
@@ -704,12 +657,12 @@ async def cb_router(_, query):
         for it in items:
             sid = str(it["_id"])
             label = f"{it['country']} | {it['category_title']} — ₹{float(it['price']):.0f}"
-            rows.append([make_btn(label, data=f"buyacc:{sid}", emoji_id=EMOJI_SHOP, green=True)])
-        rows.append([make_btn("Back", data="home", emoji_id=EMOJI_BACK, green=True)])
+            rows.append([make_btn(label, data=f"buyacc:{sid}", green=True)])
+        rows.append([make_btn("⬅️ Back", data="home", green=True)])
         await edit_styled_message(
             chat_id,
             msg_id,
-            f"{pe(EMOJI_SHOP, '🛒')} <b>Available Accounts (Select to Buy):</b>",
+            "🛒 <b>Available Accounts (Select to Buy):</b>",
             rows,
         )
         await query.answer()
@@ -727,14 +680,14 @@ async def cb_router(_, query):
             await edit_styled_message(
                 chat_id,
                 msg_id,
-                f"{pe(EMOJI_NO, '❌')} <b>Insufficient Wallet Balance!</b>\n\n"
+                f"❌ <b>Insufficient Wallet Balance!</b>\n\n"
                 f"• Item: <code>{acc['country']} | {acc['category_title']}</code>\n"
                 f"• Price: <code>₹{price:.2f}</code>\n"
                 f"• Your Balance: <code>₹{u.get('balance', 0.0):.2f}</code>\n\n"
                 "Pehle QR scan karke deposit karein:",
                 [
-                    [make_btn("Deposit", data="deposit:start", emoji_id=EMOJI_DEPOSIT, green=True)],
-                    [make_btn("Back", data="shop:list", emoji_id=EMOJI_BACK, green=True)],
+                    [make_btn("💳 Deposit", data="deposit:start", green=True)],
+                    [make_btn("⬅️ Back", data="shop:list", green=True)],
                 ],
             )
             await query.answer()
@@ -750,7 +703,7 @@ async def cb_router(_, query):
             await edit_styled_message(
                 chat_id,
                 msg_id,
-                f"{pe(EMOJI_NO, '⚠️')} Ye account abhi kisi aur ne le liya, aapka balance wapas add kar diya gaya hai.",
+                "⚠️ Ye account abhi kisi aur ne le liya, aapka balance wapas add kar diya gaya hai.",
                 home_keyboard(uid),
             )
             await query.answer()
@@ -760,15 +713,15 @@ async def cb_router(_, query):
         await edit_styled_message(
             chat_id,
             msg_id,
-            f"{pe(EMOJI_OK, '✅')} <b>Account Purchased!</b>\n\n"
+            f"✅ <b>Account Purchased!</b>\n\n"
             f"• <b>Order ID:</b> <code>{order_id}</code>\n"
             f"• <b>Phone Number:</b> <code>{claimed['phone']}</code>\n"
             f"• <b>Country/Type:</b> <code>{claimed['country']} | {claimed['category_title']}</code>\n"
             f"• <b>Paid:</b> <code>₹{price:.2f}</code>\n\n"
             "Number apne device me daal kar OTP bhejein, phir <b>Get OTP &amp; 2FA</b> dabayein:",
             [
-                [make_btn("Get OTP & 2FA", data=f"getotp:{sid}", emoji_id=EMOJI_OTP, green=True)],
-                [make_btn("Main Menu", data="home", emoji_id=EMOJI_BACK, green=True)],
+                [make_btn("📩 Get OTP & 2FA", data=f"getotp:{sid}", green=True)],
+                [make_btn("🏠 Main Menu", data="home", green=True)],
             ],
         )
         await query.answer()
@@ -779,8 +732,8 @@ async def cb_router(_, query):
             await edit_styled_message(
                 chat_id,
                 msg_id,
-                f"{pe(EMOJI_ORDERS, '📦')} Aapne abhi tak koi account buy nahi kiya hai.",
-                [[make_btn("Back", data="home", emoji_id=EMOJI_BACK, green=True)]],
+                "📦 Aapne abhi tak koi account buy nahi kiya hai.",
+                [[make_btn("⬅️ Back", data="home", green=True)]],
             )
             await query.answer()
             return
@@ -788,13 +741,13 @@ async def cb_router(_, query):
         rows = []
         for o in orders:
             rows.append(
-                [make_btn(f"{o['phone']} (₹{o['price']:.0f})", data=f"getotp:{o['stock_id']}", emoji_id=EMOJI_ORDERS, green=True)]
+                [make_btn(f"📱 {o['phone']} (₹{o['price']:.0f})", data=f"getotp:{o['stock_id']}", green=True)]
             )
-        rows.append([make_btn("Back", data="home", emoji_id=EMOJI_BACK, green=True)])
+        rows.append([make_btn("⬅️ Back", data="home", green=True)])
         await edit_styled_message(
             chat_id,
             msg_id,
-            f"{pe(EMOJI_ORDERS, '📦')} <b>My Orders (Tap to Get OTP &amp; 2FA):</b>",
+            "📦 <b>My Orders (Tap to Get OTP &amp; 2FA):</b>",
             rows,
         )
         await query.answer()
@@ -810,16 +763,16 @@ async def cb_router(_, query):
         try:
             otp_code, raw_text, pw_2fa = await fetch_latest_otp_and_2fa(acc)
         except Exception as e:
-            await send_styled_message(chat_id, f"{pe(EMOJI_NO, '❌')} Error: <code>{e}</code>")
+            await send_styled_message(chat_id, f"❌ Error: <code>{e}</code>")
             return
 
         pw_text = f"<code>{pw_2fa}</code>" if pw_2fa else "<code>Not Set</code>"
         await send_styled_message(
             chat_id,
-            f"{pe(EMOJI_OTP, '🔑')} <b>Account Credentials (<code>{acc['phone']}</code>)</b>\n\n"
+            f"🔑 <b>Account Credentials (<code>{acc['phone']}</code>)</b>\n\n"
             f"• <b>OTP:</b> <code>{otp_code or 'Not found yet'}</code>\n"
             f"• <b>2FA Password:</b> {pw_text}\n"
-            f"{pe(EMOJI_ORDERS, '📩')} <code>{raw_text[:200]}</code>",
+            f"📩 <code>{raw_text[:200]}</code>",
         )
 
     elif data == "admin:add_start" and uid == Config.ADMIN_ID:
@@ -828,7 +781,7 @@ async def cb_router(_, query):
         await edit_styled_message(
             chat_id,
             msg_id,
-            f"{pe(EMOJI_ADMIN, '🌍')} <b>Add Stock (Step 1/5)</b>\nCountry ka naam bhejein (jaise <code>India</code>, <code>United States</code>, <code>Bangladesh</code>):",
+            "🌍 <b>Add Stock (Step 1/5)</b>\nCountry ka naam bhejein (jaise <code>India</code>, <code>United States</code>, <code>Bangladesh</code>):",
         )
         await query.answer()
 
@@ -841,11 +794,11 @@ async def cb_router(_, query):
             await edit_styled_message(
                 chat_id,
                 msg_id,
-                f"{pe(EMOJI_OK, '✅')} Approved UTR <code>{req['utr']}</code> (+₹{req['amount']:.2f})",
+                f"✅ Approved UTR <code>{req['utr']}</code> (+₹{req['amount']:.2f})",
             )
             await send_styled_message(
                 int(req["user_id"]),
-                f"{pe(EMOJI_OK, '✅')} Aapka UTR <code>{req['utr']}</code> approve ho gaya! <code>₹{req['amount']:.2f}</code> wallet me add ho gaye.",
+                f"✅ Aapka UTR <code>{req['utr']}</code> approve ho gaya! <code>₹{req['amount']:.2f}</code> wallet me add ho gaye.",
             )
         await query.answer("Approved")
 
@@ -858,11 +811,11 @@ async def cb_router(_, query):
             await edit_styled_message(
                 chat_id,
                 msg_id,
-                f"{pe(EMOJI_NO, '❌')} Declined UTR <code>{req['utr']}</code>",
+                f"❌ Declined UTR <code>{req['utr']}</code>",
             )
             await send_styled_message(
                 int(req["user_id"]),
-                f"{pe(EMOJI_NO, '❌')} Aapka UTR <code>{req['utr']}</code> decline kar diya gaya hai.",
+                f"❌ Aapka UTR <code>{req['utr']}</code> decline kar diya gaya hai.",
             )
         await query.answer("Declined")
 
