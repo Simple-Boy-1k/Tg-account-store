@@ -1,3 +1,4 @@
+import threading
 from datetime import datetime, timezone
 from bson import ObjectId
 from cryptography.fernet import Fernet
@@ -5,18 +6,31 @@ from pymongo import MongoClient, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 from config import Config
 
+_CLIENT_LOCK = threading.Lock()
+_MONGO_CLIENT: MongoClient | None = None
+_UTR_INDEX_READY = False
+
 
 def get_db():
+    global _MONGO_CLIENT, _UTR_INDEX_READY
     if not Config.MONGO_URI:
         raise ValueError("MONGO_URI is missing in environment variables.")
-    client = MongoClient(Config.MONGO_URI, serverSelectionTimeoutMS=8000)
-    db = client[Config.MONGO_DB_NAME]
-    # Ensure UTR can never be reused twice
-    try:
-        db["used_utrs"].create_index("utr", unique=True)
-    except Exception:
-        pass
-    return db
+
+    with _CLIENT_LOCK:
+        if _MONGO_CLIENT is None:
+            _MONGO_CLIENT = MongoClient(
+                Config.MONGO_URI,
+                serverSelectionTimeoutMS=8000,
+                connectTimeoutMS=8000,
+            )
+        db = _MONGO_CLIENT[Config.MONGO_DB_NAME]
+        if not _UTR_INDEX_READY:
+            try:
+                db["used_utrs"].create_index("utr", unique=True)
+                _UTR_INDEX_READY = True
+            except Exception:
+                pass
+        return db
 
 
 def get_or_create_fernet_key() -> str:
@@ -26,17 +40,21 @@ def get_or_create_fernet_key() -> str:
     meta = get_db()["store_meta"]
     doc = meta.find_one({"_id": "encryption_key"})
     if doc and doc.get("key"):
-        return doc["key"]
+        return str(doc["key"]).strip()
 
     key = Fernet.generate_key().decode("utf-8")
-    meta.insert_one(
+    meta.update_one(
+        {"_id": "encryption_key"},
         {
-            "_id": "encryption_key",
-            "key": key,
-            "created_at": datetime.now(timezone.utc),
-        }
+            "$setOnInsert": {
+                "key": key,
+                "created_at": datetime.now(timezone.utc),
+            }
+        },
+        upsert=True,
     )
-    return key
+    saved = meta.find_one({"_id": "encryption_key"})
+    return str(saved["key"]).strip() if saved and saved.get("key") else key
 
 
 def get_or_create_user(user_id: int, name: str = "User") -> dict:
@@ -50,7 +68,12 @@ def get_or_create_user(user_id: int, name: str = "User") -> dict:
             "lang": "en",
             "created_at": datetime.now(timezone.utc),
         }
-        users.insert_one(doc)
+        try:
+            users.insert_one(doc)
+        except DuplicateKeyError:
+            existing = users.find_one({"_id": user_id})
+            if existing:
+                return existing
     return doc
 
 
@@ -203,7 +226,10 @@ def get_utr_by_id(utr_id: str):
 
 def set_utr_status(utr_id: str, status: str):
     utrs = get_db()["utr_requests"]
-    utrs.update_one(
-        {"_id": ObjectId(utr_id)},
-        {"$set": {"status": status, "updated_at": datetime.now(timezone.utc)}},
-    )
+    try:
+        utrs.update_one(
+            {"_id": ObjectId(utr_id)},
+            {"$set": {"status": status, "updated_at": datetime.now(timezone.utc)}},
+        )
+    except Exception:
+        pass
