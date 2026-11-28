@@ -3,3 +3,4 @@ tgcrypto==1.2.5
 pymongo==4.10.1
 dnspython==2.7.0
 cryptography==43.0.3
+qrcode[pil]==8.0
