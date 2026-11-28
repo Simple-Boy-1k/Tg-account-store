@@ -81,10 +81,11 @@ def make_btn(
     eid = str(emoji_id or "").strip()
     if eid:
         item["icon_custom_emoji_id"] = eid
-    if url:
-        item["url"] = url
+    clean_url = str(url or "").strip()
+    if clean_url:
+        item["url"] = clean_url
     elif data:
-        item["callback_data"] = data
+        item["callback_data"] = str(data)
     if green:
         item["style"] = "success"
     return item
@@ -120,24 +121,25 @@ def _post_tg(method: str, payload: dict) -> bool:
 
     markup_obj = payload.get("reply_markup")
     rows = markup_obj.get("inline_keyboard", []) if isinstance(markup_obj, dict) else []
+    if not rows:
+        return False
 
     styled_rows = []
     for row in rows:
         new_row = []
         for b in row:
             nb = {"text": b["text"]}
-            if "url" in b:
+            if b.get("url"):
                 nb["url"] = b["url"]
-            elif "callback_data" in b:
+            elif b.get("callback_data"):
                 nb["callback_data"] = b["callback_data"]
-            if "style" in b:
+            if b.get("style"):
                 nb["style"] = b["style"]
             new_row.append(nb)
         styled_rows.append(new_row)
 
     p2 = dict(payload)
-    if rows:
-        p2["reply_markup"] = {"inline_keyboard": styled_rows}
+    p2["reply_markup"] = {"inline_keyboard": styled_rows}
     if _http_post_json(url, p2):
         return True
 
@@ -146,19 +148,19 @@ def _post_tg(method: str, payload: dict) -> bool:
         new_row = []
         for b in row:
             nb = {"text": b["text"]}
-            if "url" in b:
+            if b.get("url"):
                 nb["url"] = b["url"]
-            elif "callback_data" in b:
+            elif b.get("callback_data"):
                 nb["callback_data"] = b["callback_data"]
-            plain_rows.append(new_row)
+            new_row.append(nb)
+        plain_rows.append(new_row)
 
     p3 = dict(payload)
     if "text" in p3:
         p3["text"] = _strip_tg_emojis(p3["text"])
     if "caption" in p3:
         p3["caption"] = _strip_tg_emojis(p3["caption"])
-    if rows:
-        p3["reply_markup"] = {"inline_keyboard": plain_rows}
+    p3["reply_markup"] = {"inline_keyboard": plain_rows}
     return _http_post_json(url, p3)
 
 
@@ -246,9 +248,9 @@ async def send_styled_photo(chat_id: int, photo_bytes, caption: str, rows: list[
             nr = []
             for b in row:
                 nb = {"text": b["text"]}
-                if "url" in b:
+                if b.get("url"):
                     nb["url"] = b["url"]
-                elif "callback_data" in b:
+                elif b.get("callback_data"):
                     nb["callback_data"] = b["callback_data"]
                 nr.append(nb)
             clean_rows.append(nr)
