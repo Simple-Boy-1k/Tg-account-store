@@ -1,6 +1,8 @@
 import asyncio
+import json
 import re
-import requests
+import urllib.parse
+import urllib.request
 
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
@@ -83,17 +85,28 @@ def make_btn(
     return item
 
 
-def _post_tg(method: str, payload: dict):
+def _http_post_json(url: str, body: dict) -> bool:
+    try:
+        raw = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=raw,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+def _post_tg(method: str, payload: dict) -> bool:
     token = getattr(Config, "BOT_TOKEN", "")
     if not token:
         return False
     url = f"https://api.telegram.org/bot{token}/{method}"
 
-    def _send(body: dict):
-        res = requests.post(url, json=body, timeout=10)
-        return res.ok
-
-    if _send(payload):
+    if _http_post_json(url, payload):
         return True
 
     markup_obj = payload.get("reply_markup")
@@ -115,7 +128,7 @@ def _post_tg(method: str, payload: dict):
 
     p2 = dict(payload)
     p2["reply_markup"] = {"inline_keyboard": styled_rows}
-    if _send(p2):
+    if _http_post_json(url, p2):
         return True
 
     plain_rows = []
@@ -131,7 +144,7 @@ def _post_tg(method: str, payload: dict):
 
     p3 = dict(payload)
     p3["reply_markup"] = {"inline_keyboard": plain_rows}
-    return _send(p3)
+    return _http_post_json(url, p3)
 
 
 async def send_styled_message(chat_id: int, text: str, rows: list[list[dict]] | None = None):
@@ -166,18 +179,48 @@ async def send_styled_photo(chat_id: int, photo_bytes, caption: str, rows: list[
     raw_bytes = photo_bytes.read() if hasattr(photo_bytes, "read") else photo_bytes
 
     def _send_photo():
-        url = f"https://api.telegram.org/bot{token}/sendPhoto"
-        data = {
-            "chat_id": str(chat_id),
-            "caption": caption,
-            "parse_mode": "HTML",
-        }
-        if rows is not None:
-            import json
-            data["reply_markup"] = json.dumps({"inline_keyboard": rows})
-        files = {"photo": ("qr.png", raw_bytes, "image/png")}
-        res = requests.post(url, data=data, files=files, timeout=15)
-        return res.ok
+        try:
+            boundary = "----TgBotBoundary7MA4YWxkTrZu0gW"
+            crlf = "\r\n"
+            parts = []
+
+            fields = {
+                "chat_id": str(chat_id),
+                "caption": caption,
+                "parse_mode": "HTML",
+            }
+            if rows is not None:
+                fields["reply_markup"] = json.dumps({"inline_keyboard": rows})
+
+            for k, v in fields.items():
+                parts.append(
+                    (
+                        f"--{boundary}{crlf}"
+                        f'Content-Disposition: form-data; name="{k}"{crlf}{crlf}'
+                        f"{v}{crlf}"
+                    ).encode("utf-8")
+                )
+
+            file_header = (
+                f"--{boundary}{crlf}"
+                f'Content-Disposition: form-data; name="photo"; filename="qr.png"{crlf}'
+                f"Content-Type: image/png{crlf}{crlf}"
+            ).encode("utf-8")
+            parts.append(file_header + raw_bytes + crlf.encode("utf-8"))
+            parts.append(f"--{boundary}--{crlf}".encode("utf-8"))
+
+            body = b"".join(parts)
+            url = f"https://api.telegram.org/bot{token}/sendPhoto"
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return 200 <= resp.status < 300
+        except Exception:
+            return False
 
     await asyncio.to_thread(_send_photo)
 
