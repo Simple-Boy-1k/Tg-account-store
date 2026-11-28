@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import re
 
 try:
@@ -27,9 +28,10 @@ from db import (
     get_utr_by_id,
     list_available_stock,
     list_user_orders,
+    lock_and_submit_utr,
+    release_utr_lock,
     set_stock_item_price,
     set_utr_status,
-    submit_utr_request,
 )
 from qr import generate_upi_qr_bytes
 
@@ -44,9 +46,61 @@ app = Client(
 USER_STATE = {}
 ADMIN_STATE = {}
 
+GREEN_STYLE = "success"
+# Apni custom premium emoji IDs yahan set karein
+EMOJI_MAIN = "5368324170671202286"
+EMOJI_SHOP = "5368324170671202286"
+EMOJI_WALLET = "5368324170671202286"
+EMOJI_DEPOSIT = "5368324170671202286"
+EMOJI_ORDERS = "5368324170671202286"
+EMOJI_SUPPORT = "5368324170671202286"
+EMOJI_ADMIN = "5368324170671202286"
+EMOJI_PRICE = "5368324170671202286"
+EMOJI_OTP = "5368324170671202286"
+EMOJI_BACK = "5368324170671202286"
+EMOJI_OK = "5368324170671202286"
+EMOJI_NO = "5368324170671202286"
 
-def btn(text: str, data: str) -> InlineKeyboardButton:
-    return InlineKeyboardButton(text, callback_data=data)
+
+def pe(emoji_id: str, fallback: str = "✦") -> str:
+    eid = str(emoji_id or EMOJI_MAIN).strip()
+    return f'<tg-emoji emoji-id="{eid}">{fallback}</tg-emoji>'
+
+
+def btn(
+    text: str,
+    data: str | None = None,
+    url: str | None = None,
+    emoji_id: str = EMOJI_MAIN,
+) -> InlineKeyboardButton:
+    sig = inspect.signature(InlineKeyboardButton.__init__)
+    kwargs = {}
+
+    if data is not None:
+        kwargs["callback_data"] = data
+    if url is not None:
+        kwargs["url"] = url
+
+    if "style" in sig.parameters:
+        kwargs["style"] = GREEN_STYLE
+
+    eid = str(emoji_id or EMOJI_MAIN).strip()
+    if "icon_custom_emoji_id" in sig.parameters and eid:
+        kwargs["icon_custom_emoji_id"] = eid
+
+    try:
+        return InlineKeyboardButton(text, **kwargs)
+    except TypeError:
+        fallback_kwargs = {}
+        if data is not None:
+            fallback_kwargs["callback_data"] = data
+        if url is not None:
+            fallback_kwargs["url"] = url
+        return InlineKeyboardButton(text, **fallback_kwargs)
+
+
+def markup(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(rows)
 
 
 def get_support_link() -> str:
@@ -58,27 +112,27 @@ def get_support_link() -> str:
 
 def home_keyboard(user_id: int) -> InlineKeyboardMarkup:
     rows = [
-        [btn("🛒 Purchase Accounts", "shop:list")],
+        [btn("Purchase Accounts", "shop:list", emoji_id=EMOJI_SHOP)],
         [
-            btn("💼 My Wallet", "wallet:info"),
-            btn("💳 Deposit (QR / UTR)", "deposit:start"),
+            btn("My Wallet", "wallet:info", emoji_id=EMOJI_WALLET),
+            btn("Deposit (QR / UTR)", "deposit:start", emoji_id=EMOJI_DEPOSIT),
         ],
         [
-            btn("📦 My Orders", "orders:list"),
-            InlineKeyboardButton("🆘 SOS Support", url=get_support_link()),
+            btn("My Orders", "orders:list", emoji_id=EMOJI_ORDERS),
+            btn("SOS Support", url=get_support_link(), emoji_id=EMOJI_SUPPORT),
         ],
     ]
     if user_id == Config.ADMIN_ID:
-        rows.append([btn("🛠 Admin Control", "admin:panel")])
-    return InlineKeyboardMarkup(rows)
+        rows.append([btn("Admin Control", "admin:panel", emoji_id=EMOJI_ADMIN)])
+    return markup(rows)
 
 
 def admin_panel_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
+    return markup(
         [
-            [btn("➕ Add Account Stock", "admin:add_start")],
-            [btn("💰 Set Price (Per Account)", "admin:price_list")],
-            [btn("⬅️ Back to Menu", "home")],
+            [btn("Add Account Stock", "admin:add_start", emoji_id=EMOJI_ADMIN)],
+            [btn("Set Price (Per Account)", "admin:price_list", emoji_id=EMOJI_PRICE)],
+            [btn("Back to Menu", "home", emoji_id=EMOJI_BACK)],
         ]
     )
 
@@ -128,10 +182,10 @@ async def start_cmd(_, message):
     USER_STATE.pop(uid, None)
     user_doc = get_or_create_user(uid, message.from_user.first_name or "User")
     await message.reply_text(
-        f"🏠 **Welcome, {user_doc.get('name')}**\n\n"
-        f"Browse verified Telegram accounts with instant delivery.\n"
-        f"💰 **Wallet Balance:** `₹{user_doc.get('balance', 0.0):.2f}`\n\n"
-        "Select an option below:",
+        f"{pe(EMOJI_MAIN)} <b>Welcome, {user_doc.get('name')}</b>\n\n"
+        f"{pe(EMOJI_SHOP)} Browse verified Telegram accounts with instant delivery.\n"
+        f"{pe(EMOJI_WALLET)} <b>Wallet Balance:</b> <code>₹{user_doc.get('balance', 0.0):.2f}</code>\n\n"
+        f"{pe(EMOJI_MAIN)} Select an option below:",
         reply_markup=home_keyboard(uid),
     )
 
@@ -141,7 +195,10 @@ async def cancel_cmd(_, message):
     uid = message.from_user.id
     await cleanup_admin_client(uid)
     USER_STATE.pop(uid, None)
-    await message.reply_text("❌ Cancelled.", reply_markup=home_keyboard(uid))
+    await message.reply_text(
+        f"{pe(EMOJI_NO)} Process cancelled.",
+        reply_markup=home_keyboard(uid),
+    )
 
 
 @app.on_message(filters.private & filters.text)
@@ -161,7 +218,7 @@ async def text_router(_, message):
                 if new_price < 0:
                     raise ValueError()
             except ValueError:
-                await message.reply_text("❌ Valid price daalein (jaise `45` ya `99.5`):")
+                await message.reply_text(f"{pe(EMOJI_NO)} Valid price daalein (jaise <code>45</code>):")
                 return
 
             sid = st["target_stock_id"]
@@ -169,12 +226,12 @@ async def text_router(_, message):
             ADMIN_STATE.pop(uid, None)
             if ok:
                 await message.reply_text(
-                    f"✅ Account price update ho gaya: **₹{new_price:.2f}**",
+                    f"{pe(EMOJI_OK)} Account price updated: <b>₹{new_price:.2f}</b>",
                     reply_markup=admin_panel_keyboard(),
                 )
             else:
                 await message.reply_text(
-                    "❌ Price update nahi ho paya.",
+                    f"{pe(EMOJI_NO)} Price update failed.",
                     reply_markup=admin_panel_keyboard(),
                 )
             return
@@ -182,30 +239,30 @@ async def text_router(_, message):
         if step == "country":
             st["country"] = txt
             st["step"] = "category"
-            await message.reply_text("🏷 **Category / Title** bhejein (jaise `India Fresh` ya `USA Aged`):")
+            await message.reply_text(f"{pe(EMOJI_ADMIN)} <b>Category / Title</b> bhejein:")
             return
 
         if step == "category":
             st["category"] = txt
             st["step"] = "price"
-            await message.reply_text("💵 Is account ka **Price (₹)** bhejein (jaise `48`):")
+            await message.reply_text(f"{pe(EMOJI_PRICE)} Is account ka <b>Price (₹)</b> bhejein:")
             return
 
         if step == "price":
             try:
                 st["price"] = float(txt)
             except ValueError:
-                await message.reply_text("❌ Sahi number me price bhejein (jaise `48`):")
+                await message.reply_text(f"{pe(EMOJI_NO)} Sahi number me price bhejein:")
                 return
             st["step"] = "phone"
-            await message.reply_text("📱 Account ka **Phone Number** bhejein (`+91...`):")
+            await message.reply_text(f"{pe(EMOJI_MAIN)} Account ka <b>Phone Number</b> bhejein (<code>+91...</code>):")
             return
 
         if step == "phone":
             phone = re.sub(r"[\s\-()]", "", txt)
             if not phone.startswith("+"):
                 phone = f"+{phone}"
-            m = await message.reply_text("📲 OTP bhej raha hoon...")
+            m = await message.reply_text(f"{pe(EMOJI_OTP)} OTP bhej raha hoon...")
             client = Client(
                 name=f"stock_login_{uid}_{phone}",
                 api_id=Config.API_ID,
@@ -217,38 +274,38 @@ async def text_router(_, message):
                 sent = await client.send_code(phone)
             except PhoneNumberInvalid:
                 await cleanup_admin_client(uid)
-                await m.edit_text("❌ Invalid phone number.", reply_markup=admin_panel_keyboard())
+                await m.edit_text(f"{pe(EMOJI_NO)} Invalid phone number.", reply_markup=admin_panel_keyboard())
                 return
             except Exception as e:
                 await cleanup_admin_client(uid)
-                await m.edit_text(f"❌ Error: `{e}`", reply_markup=admin_panel_keyboard())
+                await m.edit_text(f"{pe(EMOJI_NO)} Error: <code>{e}</code>", reply_markup=admin_panel_keyboard())
                 return
             st["client"] = client
             st["phone"] = phone
             st["hash"] = sent.phone_code_hash
             st["step"] = "otp"
-            await m.edit_text(f"✉️ `{phone}` par OTP bheja gaya. **OTP** bhejein:")
+            await m.edit_text(f"{pe(EMOJI_OTP)} <code>{phone}</code> par OTP bheja gaya. <b>OTP</b> bhejein:")
             return
 
         if step == "otp":
             otp = re.sub(r"\s+", "", txt)
-            m = await message.reply_text("🔐 OTP verify kar raha hoon...")
+            m = await message.reply_text(f"{pe(EMOJI_OTP)} OTP verify kar raha hoon...")
             try:
                 await st["client"].sign_in(st["phone"], st["hash"], otp)
             except PhoneCodeInvalid:
-                await m.edit_text("❌ Galat OTP. Dobara bhejein:")
+                await m.edit_text(f"{pe(EMOJI_NO)} Galat OTP. Dobara bhejein:")
                 return
             except PhoneCodeExpired:
                 await cleanup_admin_client(uid)
-                await m.edit_text("⌛ OTP expire ho gaya.", reply_markup=admin_panel_keyboard())
+                await m.edit_text(f"{pe(EMOJI_NO)} OTP expire ho gaya.", reply_markup=admin_panel_keyboard())
                 return
             except SessionPasswordNeeded:
                 st["step"] = "2fa"
-                await m.edit_text("🔑 Is account par **2FA Password** laga hai. Password bhejein:")
+                await m.edit_text(f"{pe(EMOJI_ADMIN)} Is account par <b>2FA Password</b> laga hai. Password bhejein:")
                 return
             except Exception as e:
                 await cleanup_admin_client(uid)
-                await m.edit_text(f"❌ Login error: `{e}`", reply_markup=admin_panel_keyboard())
+                await m.edit_text(f"{pe(EMOJI_NO)} Login error: <code>{e}</code>", reply_markup=admin_panel_keyboard())
                 return
 
             me = await st["client"].get_me()
@@ -265,21 +322,24 @@ async def text_router(_, message):
                 encrypted_2fa="",
             )
             await m.edit_text(
-                f"✅ **Stock Added!**\n• Phone: `{final_phone}`\n• Price: `₹{st['price']:.2f}`\n• ID: `{sid}`",
+                f"{pe(EMOJI_OK)} <b>Stock Added!</b>\n"
+                f"{pe(EMOJI_MAIN)} Phone: <code>{final_phone}</code>\n"
+                f"{pe(EMOJI_PRICE)} Price: <code>₹{st['price']:.2f}</code>\n"
+                f"{pe(EMOJI_ORDERS)} ID: <code>{sid}</code>",
                 reply_markup=admin_panel_keyboard(),
             )
             return
 
         if step == "2fa":
             pw = txt
-            m = await message.reply_text("🔑 2FA check aur stock save kar raha hoon...")
+            m = await message.reply_text(f"{pe(EMOJI_ADMIN)} 2FA check aur stock save kar raha hoon...")
             try:
                 await st["client"].check_password(pw)
                 me = await st["client"].get_me()
                 s_str = await st["client"].export_session_string()
                 final_phone = me.phone_number or st["phone"]
             except Exception as e:
-                await m.edit_text(f"❌ 2FA error: `{e}`\nDobara password bhejein:")
+                await m.edit_text(f"{pe(EMOJI_NO)} 2FA error: <code>{e}</code>\nDobara password bhejein:")
                 return
             finally:
                 await cleanup_admin_client(uid)
@@ -294,7 +354,10 @@ async def text_router(_, message):
                 encrypted_2fa=encrypt_text(pw),
             )
             await m.edit_text(
-                f"✅ **Stock + 2FA Saved!**\n• Phone: `{final_phone}`\n• Price: `₹{st['price']:.2f}`\n• ID: `{sid}`",
+                f"{pe(EMOJI_OK)} <b>Stock + 2FA Saved!</b>\n"
+                f"{pe(EMOJI_MAIN)} Phone: <code>{final_phone}</code>\n"
+                f"{pe(EMOJI_PRICE)} Price: <code>₹{st['price']:.2f}</code>\n"
+                f"{pe(EMOJI_ORDERS)} ID: <code>{sid}</code>",
                 reply_markup=admin_panel_keyboard(),
             )
             return
@@ -307,47 +370,82 @@ async def text_router(_, message):
                 if amt <= 0:
                     raise ValueError()
             except ValueError:
-                await message.reply_text("❌ Valid amount bhejein (jaise `50`):")
+                await message.reply_text(f"{pe(EMOJI_NO)} Valid amount bhejein (jaise <code>50</code>):")
                 return
+
             ust["amount"] = amt
-            ust["step"] = "await_utr"
+            ust["step"] = "qr_ready"
             qr_img = generate_upi_qr_bytes(Config.UPI_ID, Config.STORE_NAME, amt)
             await message.reply_photo(
                 photo=qr_img,
                 caption=(
-                    f"💳 **QR Payment — ₹{amt:.2f}**\n\n"
-                    f"• **UPI ID:** `{Config.UPI_ID}`\n"
-                    f"• **Amount:** `₹{amt:.2f}`\n\n"
-                    "QR scan karke payment karein aur **12-digit UTR number** yahan bhejein:"
+                    f"{pe(EMOJI_DEPOSIT)} <b>QR Payment — ₹{amt:.2f}</b>\n\n"
+                    f"{pe(EMOJI_WALLET)} <b>UPI ID:</b> <code>{Config.UPI_ID}</code>\n"
+                    f"{pe(EMOJI_PRICE)} <b>Amount:</b> <code>₹{amt:.2f}</code>\n\n"
+                    f"{pe(EMOJI_OTP)} QR scan karke payment karein aur neeche <b>Enter UTR</b> button dabayein."
+                ),
+                reply_markup=markup(
+                    [
+                        [btn("Enter UTR", "utr:enter", emoji_id=EMOJI_DEPOSIT)],
+                        [btn("Back to Menu", "home", emoji_id=EMOJI_BACK)],
+                    ]
                 ),
             )
             return
 
         if ust["step"] == "await_utr":
+            amt = ust.get("amount")
             utr = re.sub(r"\s+", "", txt)
+
             if not re.fullmatch(r"\d{12}", utr):
-                await message.reply_text("❌ Kripya valid **12-digit UTR** number bhejein:")
+                await message.reply_text(
+                    f"{pe(EMOJI_NO)} <b>UTR Declined:</b> Valid <b>12-digit UTR</b> number daalein.\n"
+                    f"{pe(EMOJI_OTP)} Dobara try karne ke liye <b>Enter UTR</b> dabayein:",
+                    reply_markup=markup(
+                        [
+                            [btn("Enter UTR", "utr:enter", emoji_id=EMOJI_DEPOSIT)],
+                            [btn("Back to Menu", "home", emoji_id=EMOJI_BACK)],
+                        ]
+                    ),
+                )
                 return
-            amt = ust["amount"]
+
+            if not amt or float(amt) <= 0:
+                USER_STATE.pop(uid, None)
+                await message.reply_text(
+                    f"{pe(EMOJI_NO)} <b>UTR Declined:</b> Active QR payment session nahi mila.",
+                    reply_markup=home_keyboard(uid),
+                )
+                return
+
             USER_STATE.pop(uid, None)
-            utr_id, status = submit_utr_request(uid, utr, amt)
-            if status == "duplicate":
-                await message.reply_text("⚠️ Ye UTR pehle se submit ho chuka hai.", reply_markup=home_keyboard(uid))
+            utr_id, status = lock_and_submit_utr(uid, utr, float(amt), Config.UPI_ID)
+            if status != "ok":
+                await message.reply_text(
+                    f"{pe(EMOJI_NO)} <b>UTR Declined:</b> UTR <code>{utr}</code> pehle se use ho chuka hai.",
+                    reply_markup=home_keyboard(uid),
+                )
                 return
 
             await message.reply_text(
-                f"✅ **UTR Submitted!**\n• UTR: `{utr}`\n• Amount: `₹{amt:.2f}`\nVerification ke baad wallet me balance add ho jayega.",
+                f"{pe(EMOJI_OK)} <b>UTR Accepted for Verification</b>\n\n"
+                f"{pe(EMOJI_OTP)} <b>UTR:</b> <code>{utr}</code>\n"
+                f"{pe(EMOJI_PRICE)} <b>Amount:</b> <code>₹{float(amt):.2f}</code>\n"
+                f"{pe(EMOJI_WALLET)} <b>UPI ID:</b> <code>{Config.UPI_ID}</code>",
                 reply_markup=home_keyboard(uid),
             )
             if Config.ADMIN_ID:
                 await app.send_message(
                     Config.ADMIN_ID,
-                    f"🧾 **New UTR Request**\n• User: `{uid}`\n• UTR: `{utr}`\n• Amount: `₹{amt:.2f}`",
-                    reply_markup=InlineKeyboardMarkup(
+                    f"{pe(EMOJI_DEPOSIT)} <b>New UTR Request</b>\n"
+                    f"{pe(EMOJI_MAIN)} User: <code>{uid}</code>\n"
+                    f"{pe(EMOJI_OTP)} UTR: <code>{utr}</code>\n"
+                    f"{pe(EMOJI_PRICE)} Amount: <code>₹{float(amt):.2f}</code>",
+                    reply_markup=markup(
                         [
                             [
-                                btn("✅ Approve UTR", f"utr:ok:{utr_id}"),
-                                btn("❌ Reject UTR", f"utr:no:{utr_id}"),
+                                btn("Approve UTR", f"utr:ok:{utr_id}", emoji_id=EMOJI_OK),
+                                btn("Decline UTR", f"utr:no:{utr_id}", emoji_id=EMOJI_NO),
                             ]
                         ]
                     ),
@@ -363,14 +461,28 @@ async def cb_router(_, query):
     if data == "home":
         u = get_or_create_user(uid)
         await query.message.edit_text(
-            f"🏠 **{Config.STORE_NAME}**\n💰 **Wallet Balance:** `₹{u.get('balance', 0.0):.2f}`",
+            f"{pe(EMOJI_MAIN)} <b>{Config.STORE_NAME}</b>\n"
+            f"{pe(EMOJI_WALLET)} <b>Wallet Balance:</b> <code>₹{u.get('balance', 0.0):.2f}</code>",
             reply_markup=home_keyboard(uid),
+        )
+        await query.answer()
+
+    elif data == "utr:enter":
+        ust = USER_STATE.get(uid)
+        if not ust or not ust.get("amount"):
+            await query.answer("Pehle Deposit amount aur QR generate karein.", show_alert=True)
+            return
+        ust["step"] = "await_utr"
+        await query.message.reply_text(
+            f"{pe(EMOJI_DEPOSIT)} <b>Enter UTR (₹{float(ust['amount']):.2f})</b>\n\n"
+            f"{pe(EMOJI_WALLET)} Apne <code>{Config.UPI_ID}</code> payment ka <b>12-digit UTR</b> bhejein:"
         )
         await query.answer()
 
     elif data == "admin:panel" and uid == Config.ADMIN_ID:
         await query.message.edit_text(
-            "🛠 **Admin Control Panel**\nYahan se stock add karein ya kisi bhi account ki alag price set karein:",
+            f"{pe(EMOJI_ADMIN)} <b>Admin Control Panel</b>\n"
+            f"{pe(EMOJI_PRICE)} Stock add karein ya har account ka alag price set karein:",
             reply_markup=admin_panel_keyboard(),
         )
         await query.answer()
@@ -379,7 +491,7 @@ async def cb_router(_, query):
         items = list_available_stock()
         if not items:
             await query.message.edit_text(
-                "📭 Abhi koi available account stock me nahi hai.",
+                f"{pe(EMOJI_NO)} Koi available account stock me nahi hai.",
                 reply_markup=admin_panel_keyboard(),
             )
             await query.answer()
@@ -389,11 +501,11 @@ async def cb_router(_, query):
         for it in items:
             sid = str(it["_id"])
             label = f"₹{float(it['price']):.0f} | {it['country']} | {it['phone']}"
-            rows.append([btn(label, f"admin:setprice:{sid}")])
-        rows.append([btn("⬅️ Back", "admin:panel")])
+            rows.append([btn(label, f"admin:setprice:{sid}", emoji_id=EMOJI_PRICE)])
+        rows.append([btn("Back", "admin:panel", emoji_id=EMOJI_BACK)])
         await query.message.edit_text(
-            "💰 **Select Account to Set Custom Price:**",
-            reply_markup=InlineKeyboardMarkup(rows),
+            f"{pe(EMOJI_PRICE)} <b>Select Account to Set Custom Price:</b>",
+            reply_markup=markup(rows),
         )
         await query.answer()
 
@@ -405,22 +517,23 @@ async def cb_router(_, query):
             return
         ADMIN_STATE[uid] = {"step": "set_item_price", "target_stock_id": sid}
         await query.message.edit_text(
-            f"💰 **Set Price for Account**\n\n"
-            f"• **Phone:** `{acc['phone']}`\n"
-            f"• **Country/Type:** `{acc['country']} | {acc['category_title']}`\n"
-            f"• **Current Price:** `₹{float(acc['price']):.2f}`\n\n"
-            "Naya price (`₹`) bhejein (jaise `55`):"
+            f"{pe(EMOJI_PRICE)} <b>Set Price for Account</b>\n\n"
+            f"{pe(EMOJI_MAIN)} <b>Phone:</b> <code>{acc['phone']}</code>\n"
+            f"{pe(EMOJI_SHOP)} <b>Country/Type:</b> <code>{acc['country']} | {acc['category_title']}</code>\n"
+            f"{pe(EMOJI_PRICE)} <b>Current Price:</b> <code>₹{float(acc['price']):.2f}</code>\n\n"
+            f"{pe(EMOJI_OTP)} Naya price (₹) bhejein:",
         )
         await query.answer()
 
     elif data == "wallet:info":
         u = get_or_create_user(uid)
         await query.message.edit_text(
-            f"💼 **My Wallet**\n• Balance: `₹{u.get('balance', 0.0):.2f}`",
-            reply_markup=InlineKeyboardMarkup(
+            f"{pe(EMOJI_WALLET)} <b>My Wallet</b>\n"
+            f"{pe(EMOJI_PRICE)} Balance: <code>₹{u.get('balance', 0.0):.2f}</code>",
+            reply_markup=markup(
                 [
-                    [btn("💳 Deposit via QR / UTR", "deposit:start")],
-                    [btn("⬅️ Back", "home")],
+                    [btn("Deposit (QR / UTR)", "deposit:start", emoji_id=EMOJI_DEPOSIT)],
+                    [btn("Back", "home", emoji_id=EMOJI_BACK)],
                 ]
             ),
         )
@@ -429,8 +542,9 @@ async def cb_router(_, query):
     elif data == "deposit:start":
         USER_STATE[uid] = {"step": "deposit_amount"}
         await query.message.edit_text(
-            "💳 **Deposit Balance**\nKitna amount (`₹`) add karna hai? Number bhejein (jaise `50`):",
-            reply_markup=InlineKeyboardMarkup([[btn("⬅️ Back", "home")]]),
+            f"{pe(EMOJI_DEPOSIT)} <b>Deposit Balance</b>\n"
+            f"{pe(EMOJI_PRICE)} Kitna amount (₹) add karna hai? Number bhejein:",
+            reply_markup=markup([[btn("Back", "home", emoji_id=EMOJI_BACK)]]),
         )
         await query.answer()
 
@@ -438,8 +552,8 @@ async def cb_router(_, query):
         items = list_available_stock()
         if not items:
             await query.message.edit_text(
-                "📭 Abhi stock me koi account available nahi hai.",
-                reply_markup=InlineKeyboardMarkup([[btn("⬅️ Back", "home")]]),
+                f"{pe(EMOJI_NO)} Stock me koi account available nahi hai.",
+                reply_markup=markup([[btn("Back", "home", emoji_id=EMOJI_BACK)]]),
             )
             await query.answer()
             return
@@ -448,11 +562,11 @@ async def cb_router(_, query):
         for it in items:
             sid = str(it["_id"])
             label = f"{it['country']} | {it['category_title']} — ₹{float(it['price']):.0f}"
-            rows.append([btn(label, f"buyacc:{sid}")])
-        rows.append([btn("⬅️ Back", "home")])
+            rows.append([btn(label, f"buyacc:{sid}", emoji_id=EMOJI_SHOP)])
+        rows.append([btn("Back", "home", emoji_id=EMOJI_BACK)])
         await query.message.edit_text(
-            "🛒 **Available Accounts (Select to Buy):**",
-            reply_markup=InlineKeyboardMarkup(rows),
+            f"{pe(EMOJI_SHOP)} <b>Available Accounts:</b>",
+            reply_markup=markup(rows),
         )
         await query.answer()
 
@@ -467,15 +581,15 @@ async def cb_router(_, query):
         u = get_or_create_user(uid)
         if float(u.get("balance", 0.0)) < price:
             await query.message.edit_text(
-                f"❌ **Insufficient Wallet Balance!**\n\n"
-                f"• Item: `{acc['country']} | {acc['category_title']}`\n"
-                f"• Price: `₹{price:.2f}`\n"
-                f"• Your Balance: `₹{u.get('balance', 0.0):.2f}`\n\n"
-                "Pehle QR scan karke deposit karein:",
-                reply_markup=InlineKeyboardMarkup(
+                f"{pe(EMOJI_NO)} <b>Insufficient Wallet Balance!</b>\n\n"
+                f"{pe(EMOJI_SHOP)} Item: <code>{acc['country']} | {acc['category_title']}</code>\n"
+                f"{pe(EMOJI_PRICE)} Price: <code>₹{price:.2f}</code>\n"
+                f"{pe(EMOJI_WALLET)} Your Balance: <code>₹{u.get('balance', 0.0):.2f}</code>\n\n"
+                f"{pe(EMOJI_DEPOSIT)} Pehle QR scan karke deposit karein:",
+                reply_markup=markup(
                     [
-                        [btn("💳 Deposit via QR / UTR", "deposit:start")],
-                        [btn("⬅️ Back", "shop:list")],
+                        [btn("Deposit (QR / UTR)", "deposit:start", emoji_id=EMOJI_DEPOSIT)],
+                        [btn("Back", "shop:list", emoji_id=EMOJI_BACK)],
                     ]
                 ),
             )
@@ -490,7 +604,7 @@ async def cb_router(_, query):
         if not claimed:
             add_balance(uid, price)
             await query.message.edit_text(
-                "⚠️ Ye account abhi kisi aur ne le liya, aapka balance wapas add kar diya gaya hai.",
+                f"{pe(EMOJI_NO)} Account unavailable ho gaya, balance wapas add kar diya gaya hai.",
                 reply_markup=home_keyboard(uid),
             )
             await query.answer()
@@ -498,16 +612,15 @@ async def cb_router(_, query):
 
         order_id = create_order_record(uid, claimed)
         await query.message.edit_text(
-            f"✅ **Account Purchased!**\n\n"
-            f"• **Order ID:** `{order_id}`\n"
-            f"• **Phone Number:** `{claimed['phone']}`\n"
-            f"• **Country/Type:** `{claimed['country']} | {claimed['category_title']}`\n"
-            f"• **Paid:** `₹{price:.2f}`\n\n"
-            "Number apne device me daal kar OTP bhejein, phir **Get OTP & 2FA** dabayein:",
-            reply_markup=InlineKeyboardMarkup(
+            f"{pe(EMOJI_OK)} <b>Account Purchased!</b>\n\n"
+            f"{pe(EMOJI_ORDERS)} <b>Order ID:</b> <code>{order_id}</code>\n"
+            f"{pe(EMOJI_MAIN)} <b>Phone Number:</b> <code>{claimed['phone']}</code>\n"
+            f"{pe(EMOJI_SHOP)} <b>Country/Type:</b> <code>{claimed['country']} | {claimed['category_title']}</code>\n"
+            f"{pe(EMOJI_PRICE)} <b>Paid:</b> <code>₹{price:.2f}</code>",
+            reply_markup=markup(
                 [
-                    [btn("📩 Get OTP & 2FA", f"getotp:{sid}")],
-                    [btn("🏠 Main Menu", "home")],
+                    [btn("Get OTP & 2FA", f"getotp:{sid}", emoji_id=EMOJI_OTP)],
+                    [btn("Main Menu", "home", emoji_id=EMOJI_BACK)],
                 ]
             ),
         )
@@ -517,19 +630,21 @@ async def cb_router(_, query):
         orders = list_user_orders(uid)
         if not orders:
             await query.message.edit_text(
-                "📦 Aapne abhi tak koi account buy nahi kiya hai.",
-                reply_markup=InlineKeyboardMarkup([[btn("⬅️ Back", "home")]]),
+                f"{pe(EMOJI_ORDERS)} Aapne abhi tak koi account buy nahi kiya hai.",
+                reply_markup=markup([[btn("Back", "home", emoji_id=EMOJI_BACK)]]),
             )
             await query.answer()
             return
 
         rows = []
         for o in orders:
-            rows.append([btn(f"📱 {o['phone']} (₹{o['price']:.0f})", f"getotp:{o['stock_id']}")])
-        rows.append([btn("⬅️ Back", "home")])
+            rows.append(
+                [btn(f"{o['phone']} (₹{o['price']:.0f})", f"getotp:{o['stock_id']}", emoji_id=EMOJI_ORDERS)]
+            )
+        rows.append([btn("Back", "home", emoji_id=EMOJI_BACK)])
         await query.message.edit_text(
-            "📦 **My Orders (Tap to Get OTP & 2FA):**",
-            reply_markup=InlineKeyboardMarkup(rows),
+            f"{pe(EMOJI_ORDERS)} <b>My Orders:</b>",
+            reply_markup=markup(rows),
         )
         await query.answer()
 
@@ -544,22 +659,23 @@ async def cb_router(_, query):
         try:
             otp_code, raw_text, pw_2fa = await fetch_latest_otp_and_2fa(acc)
         except Exception as e:
-            await query.message.reply_text(f"❌ Error: `{e}`")
+            await query.message.reply_text(f"{pe(EMOJI_NO)} Error: <code>{e}</code>")
             return
 
-        pw_text = f"`{pw_2fa}`" if pw_2fa else "`Not Set`"
+        pw_text = f"<code>{pw_2fa}</code>" if pw_2fa else "<code>Not Set</code>"
         await query.message.reply_text(
-            f"🔑 **Account Credentials (`{acc['phone']}`)**\n\n"
-            f"• **OTP:** `{otp_code or 'Not found yet'}`\n"
-            f"• **2FA Password:** {pw_text}\n"
-            f"📩 `{raw_text[:200]}`"
+            f"{pe(EMOJI_OTP)} <b>Account Credentials (<code>{acc['phone']}</code>)</b>\n\n"
+            f"{pe(EMOJI_OTP)} <b>OTP:</b> <code>{otp_code or 'Not found yet'}</code>\n"
+            f"{pe(EMOJI_ADMIN)} <b>2FA Password:</b> {pw_text}\n"
+            f"{pe(EMOJI_ORDERS)} <code>{raw_text[:200]}</code>"
         )
 
     elif data == "admin:add_start" and uid == Config.ADMIN_ID:
         await cleanup_admin_client(uid)
         ADMIN_STATE[uid] = {"step": "country"}
         await query.message.edit_text(
-            "🌍 **Add Stock (Step 1/5)**\nCountry ka naam bhejein (jaise `India`, `United States`, `Bangladesh`):"
+            f"{pe(EMOJI_ADMIN)} <b>Add Stock (Step 1/5)</b>\n"
+            f"{pe(EMOJI_SHOP)} Country ka naam bhejein:"
         )
         await query.answer()
 
@@ -569,18 +685,27 @@ async def cb_router(_, query):
         if req and req.get("status") == "pending":
             set_utr_status(utr_id, "approved")
             add_balance(int(req["user_id"]), float(req["amount"]))
-            await query.message.edit_text(f"✅ Approved UTR `{req['utr']}` (+₹{req['amount']:.2f})")
-            await app.send_message(int(req["user_id"]), f"✅ Aapka UTR `{req['utr']}` approve ho gaya! `₹{req['amount']:.2f}` wallet me add ho gaye.")
+            await query.message.edit_text(
+                f"{pe(EMOJI_OK)} Approved UTR <code>{req['utr']}</code> (+₹{req['amount']:.2f})"
+            )
+            await app.send_message(
+                int(req["user_id"]),
+                f"{pe(EMOJI_OK)} Aapka UTR <code>{req['utr']}</code> approve ho gaya! <code>₹{req['amount']:.2f}</code> wallet me add ho gaye.",
+            )
         await query.answer("Approved")
 
     elif data.startswith("utr:no:") and uid == Config.ADMIN_ID:
         utr_id = data.split(":", 2)[2]
         req = get_utr_by_id(utr_id)
         if req and req.get("status") == "pending":
-            set_utr_status(utr_id, "rejected")
-            await query.message.edit_text(f"❌ Rejected UTR `{req['utr']}`")
-            await app.send_message(int(req["user_id"]), f"❌ Aapka UTR `{req['utr']}` reject kar diya gaya hai.")
-        await query.answer("Rejected")
+            set_utr_status(utr_id, "declined")
+            release_utr_lock(req.get("utr", ""))
+            await query.message.edit_text(f"{pe(EMOJI_NO)} Declined UTR <code>{req['utr']}</code>")
+            await app.send_message(
+                int(req["user_id"]),
+                f"{pe(EMOJI_NO)} Aapka UTR <code>{req['utr']}</code> decline kar diya gaya hai.",
+            )
+        await query.answer("Declined")
 
 
 if __name__ == "__main__":
