@@ -1,8 +1,8 @@
 {
-  "name": "TG Session Vault Bot",
-  "description": "Telegram account vault with phone+OTP+2FA login, encrypted MongoDB storage, and instant OTP + 2FA fetcher.",
+  "name": "TG Account Store Bot",
+  "description": "Telegram account store bot with country/category stock, QR + UTR deposit, per-account price control, and OTP + 2FA delivery.",
   "repository": "https://github.com/Simple-Boy-1k/Tg-account-store",
-  "keywords": ["telegram", "pyrogram", "mongodb", "heroku"],
+  "keywords": ["telegram", "pyrogram", "mongodb", "heroku", "store"],
   "env": {
     "API_ID": {
       "description": "Telegram API ID from my.telegram.org",
@@ -26,11 +26,30 @@
     },
     "MONGO_DB_NAME": {
       "description": "MongoDB database name",
-      "value": "tg_session_vault",
+      "value": "tg_account_store",
       "required": false
     },
     "FERNET_KEY": {
       "description": "Optional - leave blank to auto-generate and store key in MongoDB",
+      "required": false
+    },
+    "UPI_ID": {
+      "description": "Your UPI ID for QR payment deposits",
+      "required": true
+    },
+    "STORE_NAME": {
+      "description": "Store name shown in the bot",
+      "value": "Account Store TG",
+      "required": false
+    },
+    "SUPPORT_USERNAME": {
+      "description": "Support Telegram username without @",
+      "value": "admin",
+      "required": false
+    },
+    "SUPPORT_URL": {
+      "description": "Direct support link (e.g. https://t.me/your_support)",
+      "value": "",
       "required": false
     }
   },
