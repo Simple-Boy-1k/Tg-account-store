@@ -1,6 +1,7 @@
 import asyncio
 import json
 import re
+import urllib.parse
 import urllib.request
 
 try:
@@ -62,48 +63,48 @@ EMOJI_OK = "5447242579827523388"
 EMOJI_NO = "5447155993286832278"
 
 
-DIAL_CODE_COUNTRIES = [
-    ("+972", "Israel"),
-    ("+971", "UAE"),
-    ("+966", "Saudi Arabia"),
-    ("+880", "Bangladesh"),
-    ("+977", "Nepal"),
-    ("+92", "Pakistan"),
-    ("+91", "India"),
-    ("+62", "Indonesia"),
-    ("+60", "Malaysia"),
-    ("+63", "Philippines"),
-    ("+84", "Vietnam"),
-    ("+66", "Thailand"),
-    ("+44", "United Kingdom"),
-    ("+49", "Germany"),
-    ("+33", "France"),
-    ("+7", "Russia"),
-    ("+1", "USA / Canada"),
+DIAL_CODE_FLAGS = [
+    ("+972", "🇮🇱"),
+    ("+971", "🇦🇪"),
+    ("+966", "🇸🇦"),
+    ("+880", "🇧🇩"),
+    ("+977", "🇳🇵"),
+    ("+92", "🇵🇰"),
+    ("+91", "🇮🇳"),
+    ("+62", "🇮🇩"),
+    ("+60", "🇲🇾"),
+    ("+63", "🇵🇭"),
+    ("+84", "🇻🇳"),
+    ("+66", "🇹🇭"),
+    ("+44", "🇬🇧"),
+    ("+49", "🇩🇪"),
+    ("+33", "🇫🇷"),
+    ("+7", "🇷🇺"),
+    ("+1", "🇺🇸"),
 ]
 
 
-def detect_country_from_phone(phone: str, fallback_title: str = "") -> str:
+def detect_country_flag(phone: str, fallback_title: str = "") -> str:
     clean = re.sub(r"[\s\-()]", "", str(phone or ""))
     if not clean.startswith("+"):
         clean = f"+{clean}"
-    for code, cname in DIAL_CODE_COUNTRIES:
+    for code, flag in DIAL_CODE_FLAGS:
         if clean.startswith(code):
-            return cname
+            return flag
     up_title = str(fallback_title or "").upper()
-    for word, cname in [
-        ("INDIA", "India"),
-        ("USA", "USA"),
-        ("UNITED STATES", "USA"),
-        ("BANGLADESH", "Bangladesh"),
-        ("NEPAL", "Nepal"),
-        ("PAKISTAN", "Pakistan"),
-        ("RUSSIA", "Russia"),
-        ("UK", "UK"),
+    for word, flag in [
+        ("INDIA", "🇮🇳"),
+        ("USA", "🇺🇸"),
+        ("UNITED STATES", "🇺🇸"),
+        ("BANGLADESH", "🇧🇩"),
+        ("NEPAL", "🇳🇵"),
+        ("PAKISTAN", "🇵🇰"),
+        ("RUSSIA", "🇷🇺"),
+        ("UK", "🇬🇧"),
     ]:
         if word in up_title:
-            return cname
-    return "Account"
+            return flag
+    return "🌐"
 
 
 def is_owner(user_id: int) -> bool:
@@ -292,6 +293,50 @@ async def send_styled_photo(chat_id: int, photo_bytes, caption: str, rows: list[
     await asyncio.to_thread(_send_photo, _strip_tg_emojis(caption), clean_rows)
 
 
+def _verify_payment_via_bridge(user_id: int, amount: float, utr: str = "") -> tuple[bool, str]:
+    endpoint = (
+        getattr(Config, "PAYMENT_VERIFY_URL", "")
+        or getattr(Config, "FAM_VERIFY_URL", "")
+        or ""
+    ).strip()
+    if not endpoint:
+        return False, "Auto-verification bridge configured nahi hai."
+
+    def _call():
+        try:
+            q = urllib.parse.urlencode(
+                {
+                    "user_id": str(user_id),
+                    "amount": f"{float(amount):.2f}",
+                    "upi_id": str(getattr(Config, "UPI_ID", "")),
+                    "utr": str(utr or ""),
+                }
+            )
+            sep = "&" if "?" in endpoint else "?"
+            req = urllib.request.Request(
+                f"{endpoint}{sep}{q}",
+                headers={"Accept": "application/json", "User-Agent": "AccountStoreBot/1.0"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                raw = resp.read().decode("utf-8", errors="ignore").strip()
+                if resp.status < 200 or resp.status >= 300:
+                    return False, "Bridge response error."
+                try:
+                    data = json.loads(raw)
+                except Exception:
+                    return False, "Invalid JSON from bridge."
+                paid = bool(data.get("paid") or data.get("verified") or data.get("success"))
+                matched_utr = str(data.get("utr") or utr or "").strip()
+                if paid:
+                    return True, matched_utr
+                return False, str(data.get("message") or "Payment abhi verify nahi hua hai.")
+        except Exception as e:
+            return False, f"Verify check failed: {e}"
+
+    return _call()
+
+
 def get_support_link() -> str:
     if Config.SUPPORT_URL:
         return Config.SUPPORT_URL
@@ -324,6 +369,16 @@ def admin_panel_keyboard() -> list[list[dict]]:
     ]
 
 
+def payment_action_keyboard() -> list[list[dict]]:
+    return [
+        [
+            make_btn("Check Payment", data="pay:check", emoji_id=EMOJI_OK, green=True),
+            make_btn("Enter UTR", data="utr:enter", emoji_id=EMOJI_DEPOSIT, green=True),
+        ],
+        [make_btn("Back to Menu", data="home", emoji_id=EMOJI_BACK, green=True)],
+    ]
+
+
 def account_manage_keyboard(stock_id: str) -> list[list[dict]]:
     return [
         [make_btn("Get OTP", data=f"getotp:{stock_id}", emoji_id=EMOJI_OTP, green=True)],
@@ -339,11 +394,11 @@ def build_purchase_success_text(
     new_balance_label: str,
     remaining_stock: int | None = None,
 ) -> str:
-    country = acc_doc.get("country") or detect_country_from_phone(
+    flag = acc_doc.get("country") or detect_country_flag(
         acc_doc.get("phone", ""), acc_doc.get("category_title", "")
     )
     cat_title = acc_doc.get("category_title", "")
-    cat_line = f"{country} | {cat_title}" if cat_title else country
+    cat_line = f"{cat_title} ({flag})" if cat_title else flag
     stock_line = f"\n<b>Remaining Stock:</b> <code>{remaining_stock}</code>" if remaining_stock is not None else ""
     return (
         f"{pe(EMOJI_OK, '●')} <b>Purchase Successful</b>\n\n"
@@ -491,11 +546,11 @@ def _group_stock_by_category_and_price(items: list[dict]) -> list[dict]:
         cat, price = key
         bucket = groups[key]
         sample = bucket[0]
-        country = sample.get("country") or detect_country_from_phone(sample.get("phone", ""), cat)
+        flag = sample.get("country") or detect_country_flag(sample.get("phone", ""), cat)
         result.append(
             {
                 "category": cat,
-                "country": country,
+                "flag": flag,
                 "price": price,
                 "count": len(bucket),
                 "first_id": str(sample["_id"]),
@@ -575,7 +630,7 @@ async def text_router(_, message):
 
         if step == "category":
             st["category"] = txt
-            st["country"] = detect_country_from_phone("", txt)
+            st["country"] = detect_country_flag("", txt)
             st["step"] = "phone"
             await send_styled_message(
                 message.chat.id,
@@ -587,7 +642,7 @@ async def text_router(_, message):
             phone = re.sub(r"[\s\-()]", "", txt)
             if not phone.startswith("+"):
                 phone = f"+{phone}"
-            st["country"] = detect_country_from_phone(phone, st.get("category", ""))
+            st["country"] = detect_country_flag(phone, st.get("category", ""))
             m = await message.reply_text("OTP bhej raha hoon...")
             client = Client(
                 name=f"stock_login_{uid}_{phone}",
@@ -640,7 +695,7 @@ async def text_router(_, message):
             await cleanup_admin_client(uid)
             ADMIN_STATE[uid] = {
                 "step": "price",
-                "country": detect_country_from_phone(final_phone, st.get("category", "")),
+                "country": detect_country_flag(final_phone, st.get("category", "")),
                 "category": st["category"],
                 "phone": final_phone,
                 "tg_user_id": me.id,
@@ -670,7 +725,7 @@ async def text_router(_, message):
 
             ADMIN_STATE[uid] = {
                 "step": "price",
-                "country": detect_country_from_phone(final_phone, st.get("category", "")),
+                "country": detect_country_flag(final_phone, st.get("category", "")),
                 "category": st["category"],
                 "phone": final_phone,
                 "tg_user_id": me.id,
@@ -706,8 +761,7 @@ async def text_router(_, message):
             await send_styled_message(
                 message.chat.id,
                 f"{pe(EMOJI_OK, '✅')} <b>Stock Added!</b>\n"
-                f"• Category: <code>{st['category']}</code>\n"
-                f"• Country: <code>{st['country']}</code>\n"
+                f"• Category: <code>{st['category']} ({st['country']})</code>\n"
                 f"• Phone: <code>{st['phone']}</code>\n"
                 f"• Price: <code>₹{price_val:.2f}</code>\n"
                 f"• ID: <code>{sid}</code>",
@@ -735,11 +789,8 @@ async def text_router(_, message):
                 f"{pe(EMOJI_DEPOSIT, '💳')} <b>QR Payment — ₹{amt:.2f}</b>\n\n"
                 f"• <b>UPI ID:</b> <code>{Config.UPI_ID}</code>\n"
                 f"• <b>Amount:</b> <code>₹{amt:.2f}</code>\n\n"
-                "QR scan karke payment karein aur neeche <b>Enter UTR</b> button dabayein.",
-                [
-                    [make_btn("Enter UTR", data="utr:enter", emoji_id=EMOJI_DEPOSIT, green=True)],
-                    [make_btn("Back to Menu", data="home", emoji_id=EMOJI_BACK, green=True)],
-                ],
+                "QR scan karke payment karein, phir <b>Check Payment</b> ya <b>Enter UTR</b> dabayein.",
+                payment_action_keyboard(),
             )
             return
 
@@ -752,10 +803,7 @@ async def text_router(_, message):
                     message.chat.id,
                     f"{pe(EMOJI_NO, '❌')} <b>UTR Declined:</b> Valid <b>12-digit UTR</b> number daalein.\n"
                     "Dobara try karne ke liye <b>Enter UTR</b> dabayein:",
-                    [
-                        [make_btn("Enter UTR", data="utr:enter", emoji_id=EMOJI_DEPOSIT, green=True)],
-                        [make_btn("Back to Menu", data="home", emoji_id=EMOJI_BACK, green=True)],
-                    ],
+                    payment_action_keyboard(),
                 )
                 return
 
@@ -768,7 +816,6 @@ async def text_router(_, message):
                 )
                 return
 
-            USER_STATE.pop(uid, None)
             utr_id, status = lock_and_submit_utr(uid, utr, float(amt), Config.UPI_ID)
             if status != "ok":
                 await send_styled_message(
@@ -778,13 +825,32 @@ async def text_router(_, message):
                 )
                 return
 
+            verified_ok, bridge_info = await asyncio.to_thread(
+                _verify_payment_via_bridge, uid, float(amt), utr
+            )
+            if verified_ok:
+                USER_STATE.pop(uid, None)
+                set_utr_status(utr_id, "approved")
+                add_balance(uid, float(amt))
+                u_after = get_or_create_user(uid)
+                await send_styled_message(
+                    message.chat.id,
+                    f"{pe(EMOJI_OK, '✅')} <b>Payment Verified &amp; Balance Added!</b>\n\n"
+                    f"• <b>UTR:</b> <code>{bridge_info or utr}</code>\n"
+                    f"• <b>Added:</b> <code>₹{float(amt):.2f}</code>\n"
+                    f"• <b>Wallet Balance:</b> <code>₹{float(u_after.get('balance', 0.0)):.2f}</code>",
+                    home_keyboard(uid),
+                )
+                return
+
+            USER_STATE.pop(uid, None)
             await send_styled_message(
                 message.chat.id,
-                f"{pe(EMOJI_OK, '✅')} <b>UTR Accepted for Verification (One-Time Lock Active)</b>\n\n"
+                f"{pe(EMOJI_OK, '✅')} <b>UTR Submitted for Verification (One-Time Lock Active)</b>\n\n"
                 f"• <b>UTR:</b> <code>{utr}</code>\n"
                 f"• <b>Amount:</b> <code>₹{float(amt):.2f}</code>\n"
                 f"• <b>UPI ID:</b> <code>{Config.UPI_ID}</code>\n\n"
-                "Verification ke baad wallet balance add ho jayega.",
+                "Payment receive/verify hone ke baad wallet balance add ho jayega.",
                 home_keyboard(uid),
             )
             if Config.ADMIN_ID:
@@ -821,6 +887,34 @@ async def cb_router(_, query):
             home_keyboard(uid),
         )
         await query.answer()
+
+    elif data == "pay:check":
+        ust = USER_STATE.get(uid)
+        if not ust or not ust.get("amount"):
+            await query.answer("Pehle Deposit amount aur QR generate karein.", show_alert=True)
+            return
+        amt = float(ust["amount"])
+        await query.answer("Checking payment status...")
+        verified_ok, info = await asyncio.to_thread(_verify_payment_via_bridge, uid, amt, "")
+        if verified_ok:
+            USER_STATE.pop(uid, None)
+            add_balance(uid, amt)
+            u_after = get_or_create_user(uid)
+            await send_styled_message(
+                chat_id,
+                f"{pe(EMOJI_OK, '✅')} <b>Payment Successful!</b>\n\n"
+                f"• <b>Amount Added:</b> <code>₹{amt:.2f}</code>\n"
+                f"• <b>New Balance:</b> <code>₹{float(u_after.get('balance', 0.0)):.2f}</code>",
+                home_keyboard(uid),
+            )
+        else:
+            await send_styled_message(
+                chat_id,
+                f"{pe(EMOJI_NO, '⏳')} <b>Payment Not Verified Yet</b>\n\n"
+                f"{info}\n\n"
+                "Agar payment kar diya hai to <b>Enter UTR</b> dabayein taaki 12-digit UTR se verify ho sake.",
+                payment_action_keyboard(),
+            )
 
     elif data == "utr:enter":
         ust = USER_STATE.get(uid)
@@ -930,8 +1024,8 @@ async def cb_router(_, query):
 
         for g in grouped:
             price_txt = "FREE" if owner_flag else f"₹{g['price']:.0f}"
-            lines.append(f"• <b>{g['category']}</b> ({g['country']}) — <code>{price_txt}</code> | Stock: <code>{g['count']}</code>")
-            btn_label = f"{g['category']} ({g['country']}) — {price_txt} [{g['count']} left]"
+            lines.append(f"• <b>{g['category']} ({g['flag']})</b> — <code>{price_txt}</code> | Stock: <code>{g['count']}</code>")
+            btn_label = f"{g['category']} ({g['flag']}) — {price_txt} [{g['count']} left]"
             rows.append([make_btn(btn_label[:64], data=f"buyacc:{g['first_id']}", emoji_id=EMOJI_SHOP, green=True)])
 
         rows.append([make_btn("Back", data="home", emoji_id=EMOJI_BACK, green=True)])
