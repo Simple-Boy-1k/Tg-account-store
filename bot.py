@@ -97,17 +97,36 @@ def _strip_tg_emojis(html_text: str) -> str:
 
 def _http_post_json(url: str, body: dict) -> bool:
     try:
-        raw = json.dumps(body).encode("utf-8")
+        raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
         req = urllib.request.Request(
             url,
             data=raw,
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "Connection": "keep-alive"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=6) as resp:
             return 200 <= resp.status < 300
     except Exception:
         return False
+
+
+def _build_rows(rows: list[list[dict]], keep_emoji: bool, keep_style: bool) -> list[list[dict]]:
+    out = []
+    for row in rows:
+        nr = []
+        for b in row:
+            nb = {"text": b["text"]}
+            if keep_emoji and b.get("icon_custom_emoji_id"):
+                nb["icon_custom_emoji_id"] = b["icon_custom_emoji_id"]
+            if b.get("url"):
+                nb["url"] = b["url"]
+            elif b.get("callback_data"):
+                nb["callback_data"] = b["callback_data"]
+            if keep_style and b.get("style"):
+                nb["style"] = b["style"]
+            nr.append(nb)
+        out.append(nr)
+    return out
 
 
 def _post_tg(method: str, payload: dict) -> bool:
@@ -121,47 +140,27 @@ def _post_tg(method: str, payload: dict) -> bool:
 
     markup_obj = payload.get("reply_markup")
     rows = markup_obj.get("inline_keyboard", []) if isinstance(markup_obj, dict) else []
-    if not rows:
-        return False
 
-    styled_rows = []
-    for row in rows:
-        new_row = []
-        for b in row:
-            nb = {"text": b["text"]}
-            if b.get("url"):
-                nb["url"] = b["url"]
-            elif b.get("callback_data"):
-                nb["callback_data"] = b["callback_data"]
-            if b.get("style"):
-                nb["style"] = b["style"]
-            new_row.append(nb)
-        styled_rows.append(new_row)
+    if rows:
+        p2 = dict(payload)
+        p2["reply_markup"] = {"inline_keyboard": _build_rows(rows, keep_emoji=False, keep_style=True)}
+        if _http_post_json(url, p2):
+            return True
 
-    p2 = dict(payload)
-    p2["reply_markup"] = {"inline_keyboard": styled_rows}
-    if _http_post_json(url, p2):
-        return True
+        p3 = dict(payload)
+        if "text" in p3:
+            p3["text"] = _strip_tg_emojis(p3["text"])
+        if "caption" in p3:
+            p3["caption"] = _strip_tg_emojis(p3["caption"])
+        p3["reply_markup"] = {"inline_keyboard": _build_rows(rows, keep_emoji=False, keep_style=False)}
+        return _http_post_json(url, p3)
 
-    plain_rows = []
-    for row in rows:
-        new_row = []
-        for b in row:
-            nb = {"text": b["text"]}
-            if b.get("url"):
-                nb["url"] = b["url"]
-            elif b.get("callback_data"):
-                nb["callback_data"] = b["callback_data"]
-            new_row.append(nb)
-        plain_rows.append(new_row)
-
-    p3 = dict(payload)
-    if "text" in p3:
-        p3["text"] = _strip_tg_emojis(p3["text"])
-    if "caption" in p3:
-        p3["caption"] = _strip_tg_emojis(p3["caption"])
-    p3["reply_markup"] = {"inline_keyboard": plain_rows}
-    return _http_post_json(url, p3)
+    p_no_emoji = dict(payload)
+    if "text" in p_no_emoji:
+        p_no_emoji["text"] = _strip_tg_emojis(p_no_emoji["text"])
+    if "caption" in p_no_emoji:
+        p_no_emoji["caption"] = _strip_tg_emojis(p_no_emoji["caption"])
+    return _http_post_json(url, p_no_emoji)
 
 
 async def send_styled_message(chat_id: int, text: str, rows: list[list[dict]] | None = None):
@@ -207,7 +206,7 @@ async def send_styled_photo(chat_id: int, photo_bytes, caption: str, rows: list[
                 "parse_mode": "HTML",
             }
             if rm_obj is not None:
-                fields["reply_markup"] = json.dumps({"inline_keyboard": rm_obj})
+                fields["reply_markup"] = json.dumps({"inline_keyboard": rm_obj}, separators=(",", ":"))
 
             for k, v in fields.items():
                 parts.append(
@@ -234,26 +233,14 @@ async def send_styled_photo(chat_id: int, photo_bytes, caption: str, rows: list[
                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with urllib.request.urlopen(req, timeout=10) as resp:
                 return 200 <= resp.status < 300
         except Exception:
             return False
 
     if _send_photo(caption, rows):
         return
-    clean_rows = None
-    if rows is not None:
-        clean_rows = []
-        for row in rows:
-            nr = []
-            for b in row:
-                nb = {"text": b["text"]}
-                if b.get("url"):
-                    nb["url"] = b["url"]
-                elif b.get("callback_data"):
-                    nb["callback_data"] = b["callback_data"]
-                nr.append(nb)
-            clean_rows.append(nr)
+    clean_rows = _build_rows(rows, keep_emoji=False, keep_style=False) if rows is not None else None
     await asyncio.to_thread(_send_photo, _strip_tg_emojis(caption), clean_rows)
 
 
@@ -330,15 +317,14 @@ async def fetch_latest_otp_and_2fa(stock_doc: dict):
 @app.on_message(filters.command("start"))
 async def start_cmd(_, message):
     uid = message.from_user.id
-    await cleanup_admin_client(uid)
+    if uid in ADMIN_STATE:
+        await cleanup_admin_client(uid)
     USER_STATE.pop(uid, None)
     user_doc = get_or_create_user(uid, message.from_user.first_name or "User")
     await send_styled_message(
         message.chat.id,
-        f"{pe(EMOJI_MAIN, '🏠')} <b>Welcome, {user_doc.get('name')}</b>\n\n"
-        f"{pe(EMOJI_SHOP, '🛒')} Browse verified Telegram accounts with instant delivery.\n"
-        f"{pe(EMOJI_WALLET, '💰')} <b>Wallet Balance:</b> <code>₹{user_doc.get('balance', 0.0):.2f}</code>\n\n"
-        f"{pe(EMOJI_MAIN, '✦')} Select an option below:",
+        f"{pe(EMOJI_MAIN, '🌐')} <b>{Config.STORE_NAME}</b>\n"
+        f"{pe(EMOJI_WALLET, '👛')} <b>Wallet Balance:</b> <code>₹{user_doc.get('balance', 0.0):.2f}</code>",
         home_keyboard(uid),
     )
 
@@ -346,7 +332,8 @@ async def start_cmd(_, message):
 @app.on_message(filters.command("cancel"))
 async def cancel_cmd(_, message):
     uid = message.from_user.id
-    await cleanup_admin_client(uid)
+    if uid in ADMIN_STATE:
+        await cleanup_admin_client(uid)
     USER_STATE.pop(uid, None)
     await send_styled_message(
         message.chat.id,
@@ -618,7 +605,7 @@ async def cb_router(_, query):
         await edit_styled_message(
             chat_id,
             msg_id,
-            f"{pe(EMOJI_MAIN, '🏠')} <b>{Config.STORE_NAME}</b>\n{pe(EMOJI_WALLET, '💰')} <b>Wallet Balance:</b> <code>₹{u.get('balance', 0.0):.2f}</code>",
+            f"{pe(EMOJI_MAIN, '🌐')} <b>{Config.STORE_NAME}</b>\n{pe(EMOJI_WALLET, '👛')} <b>Wallet Balance:</b> <code>₹{u.get('balance', 0.0):.2f}</code>",
             home_keyboard(uid),
         )
         await query.answer()
@@ -694,7 +681,7 @@ async def cb_router(_, query):
         await edit_styled_message(
             chat_id,
             msg_id,
-            f"{pe(EMOJI_WALLET, '💼')} <b>My Wallet</b>\n• Balance: <code>₹{u.get('balance', 0.0):.2f}</code>",
+            f"{pe(EMOJI_WALLET, '👛')} <b>My Wallet</b>\n• Balance: <code>₹{u.get('balance', 0.0):.2f}</code>",
             [
                 [make_btn("Deposit", data="deposit:start", emoji_id=EMOJI_DEPOSIT, green=True)],
                 [make_btn("Back", data="home", emoji_id=EMOJI_BACK, green=True)],
