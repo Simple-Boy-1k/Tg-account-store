@@ -1,9 +1,9 @@
 import asyncio
+
+asyncio.set_event_loop(asyncio.new_event_loop())
+
 from pyrogram import Client, filters
 from config import Config
-
-loop = asyncio.new_event_loop()
-asyncio.set_event_loop(loop)
 
 app = Client(
     "account_store_bot",
