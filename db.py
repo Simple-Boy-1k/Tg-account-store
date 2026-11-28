@@ -1,7 +1,8 @@
 from datetime import datetime, timezone
 from bson import ObjectId
 from cryptography.fernet import Fernet
-from pymongo import MongoClient
+from pymongo import MongoClient, ReturnDocument
+from pymongo.errors import DuplicateKeyError
 from config import Config
 
 
@@ -9,7 +10,13 @@ def get_db():
     if not Config.MONGO_URI:
         raise ValueError("MONGO_URI is missing in environment variables.")
     client = MongoClient(Config.MONGO_URI, serverSelectionTimeoutMS=8000)
-    return client[Config.MONGO_DB_NAME]
+    db = client[Config.MONGO_DB_NAME]
+    # Ensure UTR can never be reused twice
+    try:
+        db["used_utrs"].create_index("utr", unique=True)
+    except Exception:
+        pass
+    return db
 
 
 def get_or_create_fernet_key() -> str:
@@ -114,7 +121,7 @@ def claim_specific_account(stock_id: str, buyer_id: int):
                     "sold_at": datetime.now(timezone.utc),
                 }
             },
-            return_document=True,
+            return_document=ReturnDocument.AFTER,
         )
     except Exception:
         return None
@@ -147,18 +154,43 @@ def get_stock_by_id(stock_id: str):
         return None
 
 
-def submit_utr_request(user_id: int, utr: str, amount: float):
-    utrs = get_db()["utr_requests"]
-    if utrs.find_one({"utr": utr}):
-        return None, "duplicate"
+def lock_and_submit_utr(user_id: int, utr: str, amount: float, upi_id: str):
+    """
+    Atomically claims/locks the UTR so it can only ever be submitted once.
+    Returns (utr_id, status_code) where status_code is 'ok' or 'used'.
+    """
+    db = get_db()
+    used_utrs = db["used_utrs"]
+    utrs = db["utr_requests"]
+
+    try:
+        used_utrs.insert_one(
+            {
+                "utr": utr,
+                "user_id": user_id,
+                "amount": float(amount),
+                "upi_id": upi_id,
+                "locked_at": datetime.now(timezone.utc),
+            }
+        )
+    except DuplicateKeyError:
+        return None, "used"
+
     doc = {
         "user_id": user_id,
         "utr": utr,
         "amount": float(amount),
+        "upi_id": upi_id,
         "status": "pending",
         "created_at": datetime.now(timezone.utc),
     }
     return str(utrs.insert_one(doc).inserted_id), "ok"
+
+
+def release_utr_lock(utr: str):
+    if not utr:
+        return
+    get_db()["used_utrs"].delete_one({"utr": utr})
 
 
 def get_utr_by_id(utr_id: str):
