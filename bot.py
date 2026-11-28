@@ -8,7 +8,7 @@ try:
 except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
 
-from pyrogram import Client, enums, filters
+from pyrogram import Client, enums, filters, raw
 from pyrogram.errors import (
     PhoneCodeExpired,
     PhoneCodeInvalid,
@@ -60,6 +60,10 @@ EMOJI_OTP = "5445140257760639304"
 EMOJI_BACK = "5445365692004071819"
 EMOJI_OK = "5447242579827523388"
 EMOJI_NO = "5447155993286832278"
+
+
+def is_owner(user_id: int) -> bool:
+    return bool(Config.ADMIN_ID) and int(user_id) == int(Config.ADMIN_ID)
 
 
 def pe(emoji_id: str, fallback: str = "✦") -> str:
@@ -263,7 +267,7 @@ def home_keyboard(user_id: int) -> list[list[dict]]:
             make_btn("Support", url=get_support_link(), emoji_id=EMOJI_SUPPORT, green=True),
         ],
     ]
-    if user_id == Config.ADMIN_ID:
+    if is_owner(user_id):
         rows.append([make_btn("Admin Control", data="admin:panel", emoji_id=EMOJI_ADMIN, green=True)])
     return rows
 
@@ -274,6 +278,37 @@ def admin_panel_keyboard() -> list[list[dict]]:
         [make_btn("Set Price (Per Account)", data="admin:price_list", emoji_id=EMOJI_PRICE, green=True)],
         [make_btn("Back to Menu", data="home", emoji_id=EMOJI_BACK, green=True)],
     ]
+
+
+def account_manage_keyboard(stock_id: str) -> list[list[dict]]:
+    return [
+        [make_btn("Get OTP", data=f"getotp:{stock_id}", emoji_id=EMOJI_OTP, green=True)],
+        [make_btn("Devices / Logout", data=f"devlist:{stock_id}", emoji_id=EMOJI_ADMIN, green=True)],
+        [make_btn("Menu", data="home", emoji_id=EMOJI_BACK, green=True)],
+    ]
+
+
+def build_purchase_success_text(
+    order_id: str,
+    acc_doc: dict,
+    session_key: str,
+    pw_2fa: str,
+    paid_label: str,
+    new_balance_label: str,
+) -> str:
+    pw_display = f"<code>{pw_2fa}</code>" if pw_2fa else "<code>Not Set</code>"
+    return (
+        f"{pe(EMOJI_OK, '●')} <b>Purchase Successful</b>\n\n"
+        f"<b>Order:</b> <code>{order_id}</code>\n"
+        f"<b>Category:</b> <code>{acc_doc.get('country', '')} | {acc_doc.get('category_title', '')}</code>\n"
+        f"<b>Phone:</b> <code>{acc_doc.get('phone', '')}</code>\n"
+        f"<b>Amount Charged:</b> {paid_label}\n"
+        f"<b>New Balance:</b> <code>{new_balance_label}</code>\n\n"
+        f"<b>Session Key</b>\n"
+        f"<code>{session_key}</code>\n\n"
+        "Use the buttons below to fetch a login code or manage active sessions on this account.\n"
+        f"<b>Two-Step Verification password:</b> {pw_display}"
+    )
 
 
 async def cleanup_admin_client(user_id: int):
@@ -301,7 +336,7 @@ async def fetch_latest_otp_and_2fa(stock_doc: dict):
     try:
         otp_code = None
         raw_text = ""
-        async for msg in user_client.get_chat_history(777000, limit=5):
+        async for msg in user_client.get_chat_history(777000, limit=6):
             txt = msg.text or msg.caption or ""
             if txt:
                 raw_text = txt
@@ -314,6 +349,89 @@ async def fetch_latest_otp_and_2fa(stock_doc: dict):
         await user_client.stop()
 
 
+async def resend_login_otp_for_account(stock_doc: dict) -> str:
+    session_str = decrypt_text(stock_doc["encrypted_session"])
+    phone = re.sub(r"[\s\-()]", "", str(stock_doc.get("phone", "")))
+    if not phone.startswith("+"):
+        phone = f"+{phone}"
+    user_client = Client(
+        name="otp_resend_client",
+        api_id=Config.API_ID,
+        api_hash=Config.API_HASH,
+        session_string=session_str,
+        in_memory=True,
+        no_updates=True,
+    )
+    await user_client.start()
+    try:
+        await user_client.send_code(phone)
+        return phone
+    finally:
+        await user_client.stop()
+
+
+def _format_device_name(auth) -> str:
+    model = (getattr(auth, "device_model", "") or "").strip()
+    app_name = (getattr(auth, "app_name", "") or "").strip()
+    app_ver = (getattr(auth, "app_version", "") or "").strip()
+    system_ver = (getattr(auth, "system_version", "") or "").strip()
+    platform = (getattr(auth, "platform", "") or "").strip()
+
+    parts = [p for p in [model or platform, app_name, app_ver or system_ver] if p]
+    label = " • ".join(parts) if parts else f"Device #{getattr(auth, 'hash', '')}"
+    return label[:60]
+
+
+async def list_account_devices(stock_doc: dict) -> list[dict]:
+    session_str = decrypt_text(stock_doc["encrypted_session"])
+    user_client = Client(
+        name="devices_reader_client",
+        api_id=Config.API_ID,
+        api_hash=Config.API_HASH,
+        session_string=session_str,
+        in_memory=True,
+        no_updates=True,
+    )
+    await user_client.start()
+    try:
+        res = await user_client.invoke(raw.functions.account.GetAuthorizations())
+        auths = getattr(res, "authorizations", []) or []
+        devices = []
+        for a in auths:
+            devices.append(
+                {
+                    "hash": int(getattr(a, "hash", 0)),
+                    "name": _format_device_name(a),
+                    "country": getattr(a, "country", "") or "",
+                    "ip": getattr(a, "ip", "") or "",
+                    "current": bool(getattr(a, "current", False)),
+                }
+            )
+        return devices
+    finally:
+        await user_client.stop()
+
+
+async def terminate_account_device(stock_doc: dict, auth_hash: int) -> bool:
+    session_str = decrypt_text(stock_doc["encrypted_session"])
+    user_client = Client(
+        name="devices_term_client",
+        api_id=Config.API_ID,
+        api_hash=Config.API_HASH,
+        session_string=session_str,
+        in_memory=True,
+        no_updates=True,
+    )
+    await user_client.start()
+    try:
+        result = await user_client.invoke(
+            raw.functions.account.TerminateAuthorization(hash=int(auth_hash))
+        )
+        return bool(result)
+    finally:
+        await user_client.stop()
+
+
 @app.on_message(filters.command("start"))
 async def start_cmd(_, message):
     uid = message.from_user.id
@@ -321,10 +439,14 @@ async def start_cmd(_, message):
         await cleanup_admin_client(uid)
     USER_STATE.pop(uid, None)
     user_doc = get_or_create_user(uid, message.from_user.first_name or "User")
+    user_name = user_doc.get("name") or message.from_user.first_name or "User"
+    balance_val = f"{float(user_doc.get('balance', 0.0)):.2f}"
     await send_styled_message(
         message.chat.id,
-        f"{pe(EMOJI_MAIN, '🌐')} <b>{Config.STORE_NAME}</b>\n"
-        f"{pe(EMOJI_WALLET, '👛')} <b>Wallet Balance:</b> <code>₹{user_doc.get('balance', 0.0):.2f}</code>",
+        f"{pe(EMOJI_MAIN, '🏠')} <b>Welcome back, {user_name}</b>\n\n"
+        f"Browse verified Telegram accounts with instant delivery.\n\n"
+        f"{pe(EMOJI_WALLET, '👛')} <b>Wallet Balance:</b> <code>₹{balance_val}</code>\n\n"
+        "Select an option below to get started:",
         home_keyboard(uid),
     )
 
@@ -349,7 +471,7 @@ async def text_router(_, message):
     if txt.startswith("/"):
         return
 
-    if uid == Config.ADMIN_ID and uid in ADMIN_STATE:
+    if is_owner(uid) and uid in ADMIN_STATE:
         st = ADMIN_STATE[uid]
         step = st["step"]
 
@@ -623,7 +745,7 @@ async def cb_router(_, query):
         )
         await query.answer()
 
-    elif data == "admin:panel" and uid == Config.ADMIN_ID:
+    elif data == "admin:panel" and is_owner(uid):
         await edit_styled_message(
             chat_id,
             msg_id,
@@ -632,7 +754,7 @@ async def cb_router(_, query):
         )
         await query.answer()
 
-    elif data == "admin:price_list" and uid == Config.ADMIN_ID:
+    elif data == "admin:price_list" and is_owner(uid):
         items = list_available_stock()
         if not items:
             await edit_styled_message(
@@ -658,7 +780,7 @@ async def cb_router(_, query):
         )
         await query.answer()
 
-    elif data.startswith("admin:setprice:") and uid == Config.ADMIN_ID:
+    elif data.startswith("admin:setprice:") and is_owner(uid):
         sid = data.split(":", 2)[2]
         acc = get_stock_by_id(sid)
         if not acc:
@@ -711,10 +833,12 @@ async def cb_router(_, query):
             await query.answer()
             return
 
+        owner_flag = is_owner(uid)
         rows = []
         for it in items:
             sid = str(it["_id"])
-            label = f"{it['country']} | {it['category_title']} — ₹{float(it['price']):.0f}"
+            price_txt = "FREE" if owner_flag else f"₹{float(it['price']):.0f}"
+            label = f"{it['country']} | {it['category_title']} — {price_txt}"
             rows.append([make_btn(label, data=f"buyacc:{sid}", emoji_id=EMOJI_SHOP, green=True)])
         rows.append([make_btn("Back", data="home", emoji_id=EMOJI_BACK, green=True)])
         await edit_styled_message(
@@ -732,55 +856,68 @@ async def cb_router(_, query):
             await query.answer("Account already sold or unavailable", show_alert=True)
             return
 
-        price = float(acc["price"])
-        u = get_or_create_user(uid)
-        if float(u.get("balance", 0.0)) < price:
-            await edit_styled_message(
-                chat_id,
-                msg_id,
-                f"{pe(EMOJI_NO, '❌')} <b>Insufficient Wallet Balance!</b>\n\n"
-                f"• Item: <code>{acc['country']} | {acc['category_title']}</code>\n"
-                f"• Price: <code>₹{price:.2f}</code>\n"
-                f"• Your Balance: <code>₹{u.get('balance', 0.0):.2f}</code>\n\n"
-                "Pehle QR scan karke deposit karein:",
-                [
-                    [make_btn("Deposit", data="deposit:start", emoji_id=EMOJI_DEPOSIT, green=True)],
-                    [make_btn("Back", data="shop:list", emoji_id=EMOJI_BACK, green=True)],
-                ],
-            )
-            await query.answer()
-            return
+        owner_flag = is_owner(uid)
+        price = 0.0 if owner_flag else float(acc["price"])
 
-        if not deduct_balance(uid, price):
-            await query.answer("Balance deduction failed", show_alert=True)
-            return
+        if not owner_flag:
+            u = get_or_create_user(uid)
+            if float(u.get("balance", 0.0)) < price:
+                await edit_styled_message(
+                    chat_id,
+                    msg_id,
+                    f"{pe(EMOJI_NO, '❌')} <b>Insufficient Wallet Balance!</b>\n\n"
+                    f"• Item: <code>{acc['country']} | {acc['category_title']}</code>\n"
+                    f"• Price: <code>₹{price:.2f}</code>\n"
+                    f"• Your Balance: <code>₹{u.get('balance', 0.0):.2f}</code>\n\n"
+                    "Pehle QR scan karke deposit karein:",
+                    [
+                        [make_btn("Deposit", data="deposit:start", emoji_id=EMOJI_DEPOSIT, green=True)],
+                        [make_btn("Back", data="shop:list", emoji_id=EMOJI_BACK, green=True)],
+                    ],
+                )
+                await query.answer()
+                return
+
+            if not deduct_balance(uid, price):
+                await query.answer("Balance deduction failed", show_alert=True)
+                return
 
         claimed = claim_specific_account(sid, uid)
         if not claimed:
-            add_balance(uid, price)
+            if not owner_flag and price > 0:
+                add_balance(uid, price)
             await edit_styled_message(
                 chat_id,
                 msg_id,
-                f"{pe(EMOJI_NO, '⚠️')} Ye account abhi kisi aur ne le liya, aapka balance wapas add kar diya gaya hai.",
+                f"{pe(EMOJI_NO, '⚠️')} Ye account abhi kisi aur ne le liya"
+                + ("" if owner_flag else ", aapka balance wapas add kar diya gaya hai")
+                + ".",
                 home_keyboard(uid),
             )
             await query.answer()
             return
 
-        order_id = create_order_record(uid, claimed)
+        claimed_record = dict(claimed)
+        claimed_record["price"] = 0.0 if owner_flag else float(acc["price"])
+        order_id = create_order_record(uid, claimed_record)
+        updated_user = get_or_create_user(uid)
+        new_bal_str = f"₹{float(updated_user.get('balance', 0.0)):.2f}"
+        paid_label = "<code>FREE</code>" if owner_flag else f"<code>₹{price:.0f}</code>"
+        session_key = decrypt_text(claimed.get("encrypted_session", ""))
+        pw_2fa = decrypt_text(claimed.get("encrypted_2fa", ""))
+
         await edit_styled_message(
             chat_id,
             msg_id,
-            f"{pe(EMOJI_OK, '✅')} <b>Account Purchased!</b>\n\n"
-            f"• <b>Order ID:</b> <code>{order_id}</code>\n"
-            f"• <b>Phone Number:</b> <code>{claimed['phone']}</code>\n"
-            f"• <b>Country/Type:</b> <code>{claimed['country']} | {claimed['category_title']}</code>\n"
-            f"• <b>Paid:</b> <code>₹{price:.2f}</code>\n\n"
-            "Number apne device me daal kar OTP bhejein, phir <b>Get OTP &amp; 2FA</b> dabayein:",
-            [
-                [make_btn("Get OTP & 2FA", data=f"getotp:{sid}", emoji_id=EMOJI_OTP, green=True)],
-                [make_btn("Main Menu", data="home", emoji_id=EMOJI_BACK, green=True)],
-            ],
+            build_purchase_success_text(
+                order_id=str(order_id),
+                acc_doc=claimed,
+                session_key=session_key,
+                pw_2fa=pw_2fa,
+                paid_label=paid_label,
+                new_balance_label=new_bal_str,
+            ),
+            account_manage_keyboard(sid),
         )
         await query.answer()
 
@@ -798,22 +935,51 @@ async def cb_router(_, query):
 
         rows = []
         for o in orders:
+            p_val = float(o.get("price", 0.0))
+            p_label = "FREE" if p_val <= 0 else f"₹{p_val:.0f}"
             rows.append(
-                [make_btn(f"{o['phone']} (₹{o['price']:.0f})", data=f"getotp:{o['stock_id']}", emoji_id=EMOJI_ORDERS, green=True)]
+                [make_btn(f"{o['phone']} ({p_label})", data=f"accpanel:{o['stock_id']}", emoji_id=EMOJI_ORDERS, green=True)]
             )
         rows.append([make_btn("Back", data="home", emoji_id=EMOJI_BACK, green=True)])
         await edit_styled_message(
             chat_id,
             msg_id,
-            f"{pe(EMOJI_ORDERS, '📦')} <b>My Orders (Tap to Get OTP &amp; 2FA):</b>",
+            f"{pe(EMOJI_ORDERS, '📦')} <b>My Orders (Tap to Manage):</b>",
             rows,
+        )
+        await query.answer()
+
+    elif data.startswith("accpanel:"):
+        stock_id = data.split(":", 1)[1]
+        acc = get_stock_by_id(stock_id)
+        if not acc or (acc.get("buyer_id") != uid and not is_owner(uid)):
+            await query.answer("Access denied", show_alert=True)
+            return
+
+        session_key = decrypt_text(acc.get("encrypted_session", ""))
+        pw_2fa = decrypt_text(acc.get("encrypted_2fa", ""))
+        u = get_or_create_user(uid)
+        p_val = float(acc.get("price", 0.0))
+        paid_label = "<code>FREE</code>" if p_val <= 0 else f"<code>₹{p_val:.0f}</code>"
+        await edit_styled_message(
+            chat_id,
+            msg_id,
+            build_purchase_success_text(
+                order_id=str(acc.get("_id", stock_id))[-6:].upper(),
+                acc_doc=acc,
+                session_key=session_key,
+                pw_2fa=pw_2fa,
+                paid_label=paid_label,
+                new_balance_label=f"₹{float(u.get('balance', 0.0)):.2f}",
+            ),
+            account_manage_keyboard(stock_id),
         )
         await query.answer()
 
     elif data.startswith("getotp:"):
         stock_id = data.split(":", 1)[1]
         acc = get_stock_by_id(stock_id)
-        if not acc or (acc.get("buyer_id") != uid and uid != Config.ADMIN_ID):
+        if not acc or (acc.get("buyer_id") != uid and not is_owner(uid)):
             await query.answer("Access denied", show_alert=True)
             return
 
@@ -821,7 +987,14 @@ async def cb_router(_, query):
         try:
             otp_code, raw_text, pw_2fa = await fetch_latest_otp_and_2fa(acc)
         except Exception as e:
-            await send_styled_message(chat_id, f"{pe(EMOJI_NO, '❌')} Error: <code>{e}</code>")
+            await send_styled_message(
+                chat_id,
+                f"{pe(EMOJI_NO, '❌')} Error: <code>{e}</code>",
+                [
+                    [make_btn("Resend / New OTP", data=f"resendotp:{stock_id}", emoji_id=EMOJI_OTP, green=True)],
+                    [make_btn("Back", data=f"accpanel:{stock_id}", emoji_id=EMOJI_BACK, green=True)],
+                ],
+            )
             return
 
         pw_text = f"<code>{pw_2fa}</code>" if pw_2fa else "<code>Not Set</code>"
@@ -830,10 +1003,140 @@ async def cb_router(_, query):
             f"{pe(EMOJI_OTP, '🔑')} <b>Account Credentials (<code>{acc['phone']}</code>)</b>\n\n"
             f"• <b>OTP:</b> <code>{otp_code or 'Not found yet'}</code>\n"
             f"• <b>2FA Password:</b> {pw_text}\n"
-            f"{pe(EMOJI_ORDERS, '📩')} <code>{raw_text[:200]}</code>",
+            f"{pe(EMOJI_ORDERS, '📩')} <code>{raw_text[:200]}</code>\n\n"
+            "Agar purana OTP late/expire ho gaya ho to <b>Resend / New OTP</b> dabayein, phir <b>Get OTP</b> se naya code lein:",
+            [
+                [
+                    make_btn("Resend / New OTP", data=f"resendotp:{stock_id}", emoji_id=EMOJI_OTP, green=True),
+                    make_btn("Get OTP", data=f"getotp:{stock_id}", emoji_id=EMOJI_OTP, green=True),
+                ],
+                [make_btn("Devices / Logout", data=f"devlist:{stock_id}", emoji_id=EMOJI_ADMIN, green=True)],
+                [make_btn("Menu", data="home", emoji_id=EMOJI_BACK, green=True)],
+            ],
         )
 
-    elif data == "admin:add_start" and uid == Config.ADMIN_ID:
+    elif data.startswith("resendotp:"):
+        stock_id = data.split(":", 1)[1]
+        acc = get_stock_by_id(stock_id)
+        if not acc or (acc.get("buyer_id") != uid and not is_owner(uid)):
+            await query.answer("Access denied", show_alert=True)
+            return
+
+        await query.answer("Sending fresh OTP...")
+        try:
+            sent_phone = await resend_login_otp_for_account(acc)
+        except Exception as e:
+            await send_styled_message(
+                chat_id,
+                f"{pe(EMOJI_NO, '❌')} Resend OTP error: <code>{e}</code>",
+                [[make_btn("Back", data=f"accpanel:{stock_id}", emoji_id=EMOJI_BACK, green=True)]],
+            )
+            return
+
+        await send_styled_message(
+            chat_id,
+            f"{pe(EMOJI_OK, '✅')} <b>Fresh OTP Triggered!</b>\n\n"
+            f"Number <code>{sent_phone}</code> par naya login OTP bhej diya gaya hai.\n"
+            "Thodi der baad <b>Get OTP</b> dabayein:",
+            [
+                [make_btn("Get OTP", data=f"getotp:{stock_id}", emoji_id=EMOJI_OTP, green=True)],
+                [make_btn("Back", data=f"accpanel:{stock_id}", emoji_id=EMOJI_BACK, green=True)],
+            ],
+        )
+
+    elif data.startswith("devlist:"):
+        stock_id = data.split(":", 1)[1]
+        acc = get_stock_by_id(stock_id)
+        if not acc or (acc.get("buyer_id") != uid and not is_owner(uid)):
+            await query.answer("Access denied", show_alert=True)
+            return
+
+        await query.answer("Loading active devices...")
+        try:
+            devices = await list_account_devices(acc)
+        except Exception as e:
+            await send_styled_message(
+                chat_id,
+                f"{pe(EMOJI_NO, '❌')} Devices load nahi ho paye: <code>{e}</code>",
+                [[make_btn("Back", data=f"accpanel:{stock_id}", emoji_id=EMOJI_BACK, green=True)]],
+            )
+            return
+
+        if not devices:
+            await send_styled_message(
+                chat_id,
+                f"{pe(EMOJI_ORDERS, '📱')} Is account (<code>{acc['phone']}</code>) par koi active device nahi mila.",
+                [[make_btn("Back", data=f"accpanel:{stock_id}", emoji_id=EMOJI_BACK, green=True)]],
+            )
+            return
+
+        lines = [f"{pe(EMOJI_ADMIN, '📱')} <b>Active Devices — <code>{acc['phone']}</code></b>\n"]
+        btn_rows = []
+        for idx, d in enumerate(devices, start=1):
+            loc = f" ({d['country']})" if d.get("country") else ""
+            tag = " [Bot/Session]" if d.get("current") else ""
+            lines.append(f"{idx}. <b>{d['name']}</b>{loc}{tag}")
+            btn_rows.append(
+                [
+                    make_btn(
+                        f"Logout: {d['name'][:28]}",
+                        data=f"devkill:{stock_id}:{d['hash']}",
+                        emoji_id=EMOJI_NO,
+                        green=True,
+                    )
+                ]
+            )
+
+        btn_rows.append([make_btn("Refresh Devices", data=f"devlist:{stock_id}", emoji_id=EMOJI_OTP, green=True)])
+        btn_rows.append([make_btn("Back", data=f"accpanel:{stock_id}", emoji_id=EMOJI_BACK, green=True)])
+
+        await send_styled_message(chat_id, "\n".join(lines), btn_rows)
+
+    elif data.startswith("devkill:"):
+        parts = data.split(":", 2)
+        if len(parts) < 3:
+            await query.answer("Invalid device", show_alert=True)
+            return
+        stock_id = parts[1]
+        try:
+            auth_hash = int(parts[2])
+        except ValueError:
+            await query.answer("Invalid session hash", show_alert=True)
+            return
+
+        acc = get_stock_by_id(stock_id)
+        if not acc or (acc.get("buyer_id") != uid and not is_owner(uid)):
+            await query.answer("Access denied", show_alert=True)
+            return
+
+        await query.answer("Logging out device...")
+        try:
+            ok = await terminate_account_device(acc, auth_hash)
+        except Exception as e:
+            await send_styled_message(
+                chat_id,
+                f"{pe(EMOJI_NO, '❌')} Logout error: <code>{e}</code>",
+                [[make_btn("Back to Devices", data=f"devlist:{stock_id}", emoji_id=EMOJI_BACK, green=True)]],
+            )
+            return
+
+        if ok:
+            await send_styled_message(
+                chat_id,
+                f"{pe(EMOJI_OK, '✅')} Selected device se logout ho gaya (<code>{acc['phone']}</code>).",
+                [
+                    [make_btn("View Remaining Devices", data=f"devlist:{stock_id}", emoji_id=EMOJI_ADMIN, green=True)],
+                    [make_btn("Back", data=f"accpanel:{stock_id}", emoji_id=EMOJI_BACK, green=True)],
+                ],
+            )
+        else:
+            await send_styled_message(
+                chat_id,
+                f"{pe(EMOJI_NO, '⚠️')} Device terminate nahi ho paya.",
+                [[make_btn("Back to Devices", data=f"devlist:{stock_id}", emoji_id=EMOJI_BACK, green=True)]],
+            )
+
+    elif data == "admin:add_start" and is_owner(uid):
         await cleanup_admin_client(uid)
         ADMIN_STATE[uid] = {"step": "country"}
         await edit_styled_message(
@@ -843,7 +1146,7 @@ async def cb_router(_, query):
         )
         await query.answer()
 
-    elif data.startswith("utr:ok:") and uid == Config.ADMIN_ID:
+    elif data.startswith("utr:ok:") and is_owner(uid):
         utr_id = data.split(":", 2)[2]
         req = get_utr_by_id(utr_id)
         if req and req.get("status") == "pending":
@@ -860,7 +1163,7 @@ async def cb_router(_, query):
             )
         await query.answer("Approved")
 
-    elif data.startswith("utr:no:") and uid == Config.ADMIN_ID:
+    elif data.startswith("utr:no:") and is_owner(uid):
         utr_id = data.split(":", 2)[2]
         req = get_utr_by_id(utr_id)
         if req and req.get("status") == "pending":
