@@ -17,89 +17,87 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from config import Config
 from crypto_utils import decrypt_text, encrypt_text
 from db import (
-    delete_account_by_id,
-    get_account_by_id,
-    list_accounts,
-    save_account_doc,
-    set_account_status,
+    add_balance,
+    add_stock_item,
+    claim_specific_account,
+    create_order_record,
+    deduct_balance,
+    get_or_create_user,
+    get_stock_by_id,
+    get_utr_by_id,
+    list_available_stock,
+    list_user_orders,
+    set_stock_item_price,
+    set_utr_status,
+    submit_utr_request,
 )
+from qr_utils import generate_upi_qr_bytes
 
 app = Client(
-    "session_vault_bot",
+    "account_store_bot",
     api_id=Config.API_ID,
     api_hash=Config.API_HASH,
     bot_token=Config.BOT_TOKEN,
     in_memory=True,
 )
 
-LOGIN_SESSIONS = {}
+USER_STATE = {}
+ADMIN_STATE = {}
 
 
-def make_btn(text: str, callback_data: str) -> InlineKeyboardButton:
-    return InlineKeyboardButton(text, callback_data=callback_data)
+def btn(text: str, data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text, callback_data=data)
 
 
-def make_markup(rows: list[list[InlineKeyboardButton]]) -> InlineKeyboardMarkup:
+def get_support_link() -> str:
+    if Config.SUPPORT_URL:
+        return Config.SUPPORT_URL
+    uname = Config.SUPPORT_USERNAME.lstrip("@").strip() or "admin"
+    return f"https://t.me/{uname}"
+
+
+def home_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    rows = [
+        [btn("🛒 Purchase Accounts", "shop:list")],
+        [
+            btn("💼 My Wallet", "wallet:info"),
+            btn("💳 Deposit (QR / UTR)", "deposit:start"),
+        ],
+        [
+            btn("📦 My Orders", "orders:list"),
+            InlineKeyboardButton("🆘 SOS Support", url=get_support_link()),
+        ],
+    ]
+    if user_id == Config.ADMIN_ID:
+        rows.append([btn("🛠 Admin Control", "admin:panel")])
     return InlineKeyboardMarkup(rows)
 
 
-def is_admin(_, __, message) -> bool:
-    user = message.from_user
-    return bool(user and user.id == Config.ADMIN_ID)
-
-
-admin_filter = filters.create(is_admin)
-
-
-def main_menu_keyboard() -> InlineKeyboardMarkup:
-    return make_markup(
+def admin_panel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
         [
-            [
-                make_btn("📦 Saved Accounts", "list_accounts"),
-                make_btn("➕ Add Account", "add_start"),
-            ],
-            [
-                make_btn("🔄 Refresh DB View", "list_accounts"),
-            ],
+            [btn("➕ Add Account Stock", "admin:add_start")],
+            [btn("💰 Set Price (Per Account)", "admin:price_list")],
+            [btn("⬅️ Back to Menu", "home")],
         ]
     )
 
 
-async def cleanup_login_state(user_id: int):
-    state = LOGIN_SESSIONS.pop(user_id, None)
-    if state and state.get("client"):
+async def cleanup_admin_client(user_id: int):
+    st = ADMIN_STATE.get(user_id)
+    if st and st.get("client"):
         try:
-            await state["client"].disconnect()
+            await st["client"].disconnect()
         except Exception:
             pass
+    ADMIN_STATE.pop(user_id, None)
 
 
-async def finalize_and_save_login(client: Client, phone: str, two_fa_password: str):
-    me = await client.get_me()
-    session_str = await client.export_session_string()
-    clean_phone = me.phone_number if me.phone_number else phone
-    if not clean_phone.startswith("+"):
-        clean_phone = f"+{clean_phone}"
-
-    enc_session = encrypt_text(session_str)
-    enc_2fa = encrypt_text(two_fa_password) if two_fa_password else ""
-
-    doc_id = save_account_doc(
-        phone=clean_phone,
-        tg_user_id=me.id,
-        first_name=me.first_name or "Account",
-        encrypted_session=enc_session,
-        encrypted_2fa=enc_2fa,
-    )
-    return doc_id, clean_phone, me.first_name or "Account"
-
-
-async def fetch_latest_otp_and_2fa(acc_doc: dict):
-    session_str = decrypt_text(acc_doc["encrypted_session"])
-    password_2fa = decrypt_text(acc_doc.get("encrypted_2fa", ""))
-
+async def fetch_latest_otp_and_2fa(stock_doc: dict):
+    session_str = decrypt_text(stock_doc["encrypted_session"])
+    password_2fa = decrypt_text(stock_doc.get("encrypted_2fa", ""))
     user_client = Client(
-        name="temp_otp_reader",
+        name="otp_reader_client",
         api_id=Config.API_ID,
         api_hash=Config.API_HASH,
         session_string=session_str,
@@ -111,302 +109,482 @@ async def fetch_latest_otp_and_2fa(acc_doc: dict):
         otp_code = None
         raw_text = ""
         async for msg in user_client.get_chat_history(777000, limit=5):
-            text = msg.text or msg.caption or ""
-            if text:
-                raw_text = text
-                match = re.search(r"\b(\d{5})\b", text)
-                if match:
-                    otp_code = match.group(1)
+            txt = msg.text or msg.caption or ""
+            if txt:
+                raw_text = txt
+                m = re.search(r"\b(\d{5})\b", txt)
+                if m:
+                    otp_code = m.group(1)
                     break
         return otp_code, raw_text, password_2fa
     finally:
         await user_client.stop()
 
 
-@app.on_message(filters.command("start") & admin_filter)
-async def start_handler(_, message):
-    await cleanup_login_state(message.from_user.id)
+@app.on_message(filters.command("start"))
+async def start_cmd(_, message):
+    uid = message.from_user.id
+    await cleanup_admin_client(uid)
+    USER_STATE.pop(uid, None)
+    user_doc = get_or_create_user(uid, message.from_user.first_name or "User")
     await message.reply_text(
-        "🔐 **TG Session Vault Bot**\n\n"
-        "• **Add Account** dabakar Number -> OTP -> 2FA (agar laga ho) se login karein.\n"
-        "• Session aur 2FA password encrypt hokar **MongoDB** me save honge.\n"
-        "• Device me login karte waqt account chunein aur **Get OTP & 2FA** dabayein.",
-        reply_markup=main_menu_keyboard(),
+        f"🏠 **Welcome, {user_doc.get('name')}**\n\n"
+        f"Browse verified Telegram accounts with instant delivery.\n"
+        f"💰 **Wallet Balance:** `₹{user_doc.get('balance', 0.0):.2f}`\n\n"
+        "Select an option below:",
+        reply_markup=home_keyboard(uid),
     )
 
 
-@app.on_message(filters.command("cancel") & admin_filter)
-async def cancel_handler(_, message):
-    await cleanup_login_state(message.from_user.id)
-    await message.reply_text("❌ Process cancelled.", reply_markup=main_menu_keyboard())
+@app.on_message(filters.command("cancel"))
+async def cancel_cmd(_, message):
+    uid = message.from_user.id
+    await cleanup_admin_client(uid)
+    USER_STATE.pop(uid, None)
+    await message.reply_text("❌ Cancelled.", reply_markup=home_keyboard(uid))
 
 
-@app.on_message(filters.private & filters.text & admin_filter)
-async def login_wizard_handler(_, message):
-    user_id = message.from_user.id
-    state = LOGIN_SESSIONS.get(user_id)
-    if not state:
+@app.on_message(filters.private & filters.text)
+async def text_router(_, message):
+    uid = message.from_user.id
+    txt = message.text.strip()
+    if txt.startswith("/"):
         return
 
-    text = message.text.strip()
-    if text.startswith("/"):
-        return
+    # Admin flows
+    if uid == Config.ADMIN_ID and uid in ADMIN_STATE:
+        st = ADMIN_STATE[uid]
+        step = st["step"]
 
-    step = state["step"]
+        # Set custom price for a specific account
+        if step == "set_item_price":
+            try:
+                new_price = float(txt)
+                if new_price < 0:
+                    raise ValueError()
+            except ValueError:
+                await message.reply_text("❌ Valid price daalein (jaise `45` ya `99.5`):")
+                return
 
-    if step == "await_phone":
-        phone = re.sub(r"[\s\-()]", "", text)
-        if not phone.startswith("+"):
-            phone = f"+{phone}"
-
-        status_msg = await message.reply_text("📲 OTP bhej raha hoon...")
-        client = Client(
-            name=f"login_{user_id}_{phone}",
-            api_id=Config.API_ID,
-            api_hash=Config.API_HASH,
-            in_memory=True,
-        )
-        try:
-            await client.connect()
-            sent = await client.send_code(phone)
-        except PhoneNumberInvalid:
-            await cleanup_login_state(user_id)
-            await status_msg.edit_text(
-                "❌ Invalid phone number. Dobara `Add Account` se try karein.",
-                reply_markup=main_menu_keyboard(),
-            )
-            return
-        except Exception as e:
-            await cleanup_login_state(user_id)
-            await status_msg.edit_text(
-                f"❌ OTP bhejne me error aaya:\n`{e}`",
-                reply_markup=main_menu_keyboard(),
-            )
+            sid = st["target_stock_id"]
+            ok = set_stock_item_price(sid, new_price)
+            ADMIN_STATE.pop(uid, None)
+            if ok:
+                await message.reply_text(
+                    f"✅ Account price update ho gaya: **₹{new_price:.2f}**",
+                    reply_markup=admin_panel_keyboard(),
+                )
+            else:
+                await message.reply_text(
+                    "❌ Price update nahi ho paya.",
+                    reply_markup=admin_panel_keyboard(),
+                )
             return
 
-        LOGIN_SESSIONS[user_id] = {
-            "step": "await_otp",
-            "client": client,
-            "phone": phone,
-            "phone_code_hash": sent.phone_code_hash,
-        }
-        await status_msg.edit_text(
-            f"✉️ `{phone}` par OTP bhej diya gaya hai.\n\n"
-            "🔢 Ab **OTP** bhejein (jaise `12345` ya `1 2 3 4 5`)."
-        )
-
-    elif step == "await_otp":
-        otp = re.sub(r"\s+", "", text)
-        client = state["client"]
-        phone = state["phone"]
-        phone_code_hash = state["phone_code_hash"]
-
-        status_msg = await message.reply_text("🔐 OTP verify kar raha hoon...")
-        try:
-            await client.sign_in(phone, phone_code_hash, otp)
-        except PhoneCodeInvalid:
-            await status_msg.edit_text("❌ Galat OTP hai. Sahi OTP dobara bhejein:")
-            return
-        except PhoneCodeExpired:
-            await cleanup_login_state(user_id)
-            await status_msg.edit_text(
-                "⌛ OTP expire ho gaya. `Add Account` se naya OTP mangwayein.",
-                reply_markup=main_menu_keyboard(),
-            )
-            return
-        except SessionPasswordNeeded:
-            state["step"] = "await_2fa"
-            await status_msg.edit_text(
-                "🔑 Is account par **2FA Password** laga hai.\n"
-                "Apna **2FA Password** bhejein (login hone ke baad yahi save hoga):"
-            )
-            return
-        except Exception as e:
-            await cleanup_login_state(user_id)
-            await status_msg.edit_text(
-                f"❌ Login error:\n`{e}`",
-                reply_markup=main_menu_keyboard(),
-            )
+        # Add account stock flow
+        if step == "country":
+            st["country"] = txt
+            st["step"] = "category"
+            await message.reply_text("🏷 **Category / Title** bhejein (jaise `India Fresh` ya `USA Aged`):")
             return
 
-        try:
-            doc_id, clean_phone, first_name = await finalize_and_save_login(
-                client, phone, ""
+        if step == "category":
+            st["category"] = txt
+            st["step"] = "price"
+            await message.reply_text("💵 Is account ka **Price (₹)** bhejein (jaise `48`):")
+            return
+
+        if step == "price":
+            try:
+                st["price"] = float(txt)
+            except ValueError:
+                await message.reply_text("❌ Sahi number me price bhejein (jaise `48`):")
+                return
+            st["step"] = "phone"
+            await message.reply_text("📱 Account ka **Phone Number** bhejein (`+91...`):")
+            return
+
+        if step == "phone":
+            phone = re.sub(r"[\s\-()]", "", txt)
+            if not phone.startswith("+"):
+                phone = f"+{phone}"
+            m = await message.reply_text("📲 OTP bhej raha hoon...")
+            client = Client(
+                name=f"stock_login_{uid}_{phone}",
+                api_id=Config.API_ID,
+                api_hash=Config.API_HASH,
+                in_memory=True,
             )
-        finally:
-            await cleanup_login_state(user_id)
+            try:
+                await client.connect()
+                sent = await client.send_code(phone)
+            except PhoneNumberInvalid:
+                await cleanup_admin_client(uid)
+                await m.edit_text("❌ Invalid phone number.", reply_markup=admin_panel_keyboard())
+                return
+            except Exception as e:
+                await cleanup_admin_client(uid)
+                await m.edit_text(f"❌ Error: `{e}`", reply_markup=admin_panel_keyboard())
+                return
+            st["client"] = client
+            st["phone"] = phone
+            st["hash"] = sent.phone_code_hash
+            st["step"] = "otp"
+            await m.edit_text(f"✉️ `{phone}` par OTP bheja gaya. **OTP** bhejein:")
+            return
 
-        await status_msg.edit_text(
-            f"✅ **Account Login & Saved in MongoDB!**\n\n"
-            f"• **Phone:** `{clean_phone}`\n"
-            f"• **Name:** `{first_name}`\n"
-            f"• **2FA Password:** `None`\n"
-            f"• **ID:** `{doc_id}`",
-            reply_markup=main_menu_keyboard(),
-        )
+        if step == "otp":
+            otp = re.sub(r"\s+", "", txt)
+            m = await message.reply_text("🔐 OTP verify kar raha hoon...")
+            try:
+                await st["client"].sign_in(st["phone"], st["hash"], otp)
+            except PhoneCodeInvalid:
+                await m.edit_text("❌ Galat OTP. Dobara bhejein:")
+                return
+            except PhoneCodeExpired:
+                await cleanup_admin_client(uid)
+                await m.edit_text("⌛ OTP expire ho gaya.", reply_markup=admin_panel_keyboard())
+                return
+            except SessionPasswordNeeded:
+                st["step"] = "2fa"
+                await m.edit_text("🔑 Is account par **2FA Password** laga hai. Password bhejein:")
+                return
+            except Exception as e:
+                await cleanup_admin_client(uid)
+                await m.edit_text(f"❌ Login error: `{e}`", reply_markup=admin_panel_keyboard())
+                return
 
-    elif step == "await_2fa":
-        password_2fa = text
-        client = state["client"]
-        phone = state["phone"]
-
-        status_msg = await message.reply_text("🔑 2FA password check aur session save kar raha hoon...")
-        try:
-            await client.check_password(password_2fa)
-            doc_id, clean_phone, first_name = await finalize_and_save_login(
-                client, phone, password_2fa
+            me = await st["client"].get_me()
+            s_str = await st["client"].export_session_string()
+            final_phone = me.phone_number or st["phone"]
+            await cleanup_admin_client(uid)
+            sid = add_stock_item(
+                country=st["country"],
+                category_title=st["category"],
+                price=st["price"],
+                phone=final_phone,
+                tg_user_id=me.id,
+                encrypted_session=encrypt_text(s_str),
+                encrypted_2fa="",
             )
-        except Exception as e:
-            await status_msg.edit_text(
-                f"❌ 2FA Password galat hai ya error aaya:\n`{e}`\n\n"
-                "Sahi **2FA Password** dobara bhejein (ya `/cancel` karein):"
+            await m.edit_text(
+                f"✅ **Stock Added!**\n• Phone: `{final_phone}`\n• Price: `₹{st['price']:.2f}`\n• ID: `{sid}`",
+                reply_markup=admin_panel_keyboard(),
             )
             return
-        finally:
-            if user_id in LOGIN_SESSIONS:
-                await cleanup_login_state(user_id)
 
-        await status_msg.edit_text(
-            f"✅ **Account Login & Saved in MongoDB!**\n\n"
-            f"• **Phone:** `{clean_phone}`\n"
-            f"• **Name:** `{first_name}`\n"
-            f"• **2FA Password:** `{password_2fa}` _(Saved)_\n"
-            f"• **ID:** `{doc_id}`",
-            reply_markup=main_menu_keyboard(),
-        )
+        if step == "2fa":
+            pw = txt
+            m = await message.reply_text("🔑 2FA check aur stock save kar raha hoon...")
+            try:
+                await st["client"].check_password(pw)
+                me = await st["client"].get_me()
+                s_str = await st["client"].export_session_string()
+                final_phone = me.phone_number or st["phone"]
+            except Exception as e:
+                await m.edit_text(f"❌ 2FA error: `{e}`\nDobara password bhejein:")
+                return
+            finally:
+                await cleanup_admin_client(uid)
+
+            sid = add_stock_item(
+                country=st["country"],
+                category_title=st["category"],
+                price=st["price"],
+                phone=final_phone,
+                tg_user_id=me.id,
+                encrypted_session=encrypt_text(s_str),
+                encrypted_2fa=encrypt_text(pw),
+            )
+            await m.edit_text(
+                f"✅ **Stock + 2FA Saved!**\n• Phone: `{final_phone}`\n• Price: `₹{st['price']:.2f}`\n• ID: `{sid}`",
+                reply_markup=admin_panel_keyboard(),
+            )
+            return
+
+    # User deposit & UTR flow
+    if uid in USER_STATE:
+        ust = USER_STATE[uid]
+        if ust["step"] == "deposit_amount":
+            try:
+                amt = float(txt)
+                if amt <= 0:
+                    raise ValueError()
+            except ValueError:
+                await message.reply_text("❌ Valid amount bhejein (jaise `50`):")
+                return
+            ust["amount"] = amt
+            ust["step"] = "await_utr"
+            qr_img = generate_upi_qr_bytes(Config.UPI_ID, Config.STORE_NAME, amt)
+            await message.reply_photo(
+                photo=qr_img,
+                caption=(
+                    f"💳 **QR Payment — ₹{amt:.2f}**\n\n"
+                    f"• **UPI ID:** `{Config.UPI_ID}`\n"
+                    f"• **Amount:** `₹{amt:.2f}`\n\n"
+                    "QR scan karke payment karein aur **12-digit UTR number** yahan bhejein:"
+                ),
+            )
+            return
+
+        if ust["step"] == "await_utr":
+            utr = re.sub(r"\s+", "", txt)
+            if not re.fullmatch(r"\d{12}", utr):
+                await message.reply_text("❌ Kripya valid **12-digit UTR** number bhejein:")
+                return
+            amt = ust["amount"]
+            USER_STATE.pop(uid, None)
+            utr_id, status = submit_utr_request(uid, utr, amt)
+            if status == "duplicate":
+                await message.reply_text("⚠️ Ye UTR pehle se submit ho chuka hai.", reply_markup=home_keyboard(uid))
+                return
+
+            await message.reply_text(
+                f"✅ **UTR Submitted!**\n• UTR: `{utr}`\n• Amount: `₹{amt:.2f}`\nVerification ke baad wallet me balance add ho jayega.",
+                reply_markup=home_keyboard(uid),
+            )
+            if Config.ADMIN_ID:
+                await app.send_message(
+                    Config.ADMIN_ID,
+                    f"🧾 **New UTR Request**\n• User: `{uid}`\n• UTR: `{utr}`\n• Amount: `₹{amt:.2f}`",
+                    reply_markup=InlineKeyboardMarkup(
+                        [
+                            [
+                                btn("✅ Approve UTR", f"utr:ok:{utr_id}"),
+                                btn("❌ Reject UTR", f"utr:no:{utr_id}"),
+                            ]
+                        ]
+                    ),
+                )
 
 
 @app.on_callback_query()
-async def callback_handler(_, query):
-    if not query.from_user or query.from_user.id != Config.ADMIN_ID:
-        await query.answer("Unauthorized", show_alert=True)
-        return
-
+async def cb_router(_, query):
+    uid = query.from_user.id
     data = query.data
+    get_or_create_user(uid, query.from_user.first_name or "User")
 
-    if data == "add_start":
-        await cleanup_login_state(query.from_user.id)
-        LOGIN_SESSIONS[query.from_user.id] = {"step": "await_phone"}
+    if data == "home":
+        u = get_or_create_user(uid)
         await query.message.edit_text(
-            "📱 **Add Account (Step 1/3)**\n\n"
-            "Jis account ko vault me add karna hai uska **Phone Number** country code ke saath bhejein\n"
-            "(jaise `+919876543210`).\n\n"
-            "Cancel karne ke liye `/cancel` bhejein."
+            f"🏠 **{Config.STORE_NAME}**\n💰 **Wallet Balance:** `₹{u.get('balance', 0.0):.2f}`",
+            reply_markup=home_keyboard(uid),
         )
         await query.answer()
 
-    elif data == "list_accounts":
-        try:
-            docs = list_accounts()
-        except Exception as e:
-            await query.message.edit_text(
-                f"❌ MongoDB error:\n`{e}`",
-                reply_markup=main_menu_keyboard(),
-            )
-            await query.answer()
-            return
+    elif data == "admin:panel" and uid == Config.ADMIN_ID:
+        await query.message.edit_text(
+            "🛠 **Admin Control Panel**\nYahan se stock add karein ya kisi bhi account ki alag price set karein:",
+            reply_markup=admin_panel_keyboard(),
+        )
+        await query.answer()
 
-        if not docs:
+    elif data == "admin:price_list" and uid == Config.ADMIN_ID:
+        items = list_available_stock()
+        if not items:
             await query.message.edit_text(
-                "📭 Is MongoDB me koi saved account nahi mila.",
-                reply_markup=main_menu_keyboard(),
+                "📭 Abhi koi available account stock me nahi hai.",
+                reply_markup=admin_panel_keyboard(),
             )
             await query.answer()
             return
 
         rows = []
-        for d in docs:
-            status_tag = "AVAIL" if d.get("status") == "available" else "LOGIN"
-            label = f"[{status_tag}] {d.get('phone')} ({d.get('first_name')})"
-            rows.append([make_btn(label, f"acc:{str(d['_id'])}")])
-        rows.append([make_btn("🏠 Main Menu", "home")])
-
+        for it in items:
+            sid = str(it["_id"])
+            label = f"₹{float(it['price']):.0f} | {it['country']} | {it['phone']}"
+            rows.append([btn(label, f"admin:setprice:{sid}")])
+        rows.append([btn("⬅️ Back", "admin:panel")])
         await query.message.edit_text(
-            f"📦 **Saved Accounts ({len(docs)}):**\nLogin karne ke liye account select karein:",
-            reply_markup=make_markup(rows),
+            "💰 **Select Account to Set Custom Price:**",
+            reply_markup=InlineKeyboardMarkup(rows),
         )
         await query.answer()
 
-    elif data == "home":
-        await cleanup_login_state(query.from_user.id)
-        await query.message.edit_text(
-            "🔐 **TG Session Vault Bot**\nKya karna hai?",
-            reply_markup=main_menu_keyboard(),
-        )
-        await query.answer()
-
-    elif data.startswith("acc:"):
-        acc_id = data.split(":", 1)[1]
-        acc = get_account_by_id(acc_id)
-        if not acc:
-            await query.answer("Account not found in DB", show_alert=True)
-            return
-
-        set_account_status(acc_id, "in_login")
-        kb = make_markup(
-            [
-                [make_btn("📩 Get OTP & 2FA", f"otp:{acc_id}")],
-                [
-                    make_btn("✅ Mark Available", f"avail:{acc_id}"),
-                    make_btn("🗑 Delete", f"del:{acc_id}"),
-                ],
-                [make_btn("⬅️ Back to List", "list_accounts")],
-            ]
-        )
-        await query.message.edit_text(
-            f"📱 **Number Ready for Device Login**\n\n"
-            f"• **Phone Number:** `{acc.get('phone')}`\n"
-            f"• **Name:** `{acc.get('first_name')}`\n"
-            f"• **User ID:** `{acc.get('tg_user_id')}`\n\n"
-            "Is number ko apne device me daalein aur OTP bhejein, phir **Get OTP & 2FA** dabayein.",
-            reply_markup=kb,
-        )
-        await query.answer()
-
-    elif data.startswith("otp:"):
-        acc_id = data.split(":", 1)[1]
-        acc = get_account_by_id(acc_id)
+    elif data.startswith("admin:setprice:") and uid == Config.ADMIN_ID:
+        sid = data.split(":", 2)[2]
+        acc = get_stock_by_id(sid)
         if not acc:
             await query.answer("Account not found", show_alert=True)
+            return
+        ADMIN_STATE[uid] = {"step": "set_item_price", "target_stock_id": sid}
+        await query.message.edit_text(
+            f"💰 **Set Price for Account**\n\n"
+            f"• **Phone:** `{acc['phone']}`\n"
+            f"• **Country/Type:** `{acc['country']} | {acc['category_title']}`\n"
+            f"• **Current Price:** `₹{float(acc['price']):.2f}`\n\n"
+            "Naya price (`₹`) bhejein (jaise `55`):"
+        )
+        await query.answer()
+
+    elif data == "wallet:info":
+        u = get_or_create_user(uid)
+        await query.message.edit_text(
+            f"💼 **My Wallet**\n• Balance: `₹{u.get('balance', 0.0):.2f}`",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [btn("💳 Deposit via QR / UTR", "deposit:start")],
+                    [btn("⬅️ Back", "home")],
+                ]
+            ),
+        )
+        await query.answer()
+
+    elif data == "deposit:start":
+        USER_STATE[uid] = {"step": "deposit_amount"}
+        await query.message.edit_text(
+            "💳 **Deposit Balance**\nKitna amount (`₹`) add karna hai? Number bhejein (jaise `50`):",
+            reply_markup=InlineKeyboardMarkup([[btn("⬅️ Back", "home")]]),
+        )
+        await query.answer()
+
+    elif data == "shop:list":
+        items = list_available_stock()
+        if not items:
+            await query.message.edit_text(
+                "📭 Abhi stock me koi account available nahi hai.",
+                reply_markup=InlineKeyboardMarkup([[btn("⬅️ Back", "home")]]),
+            )
+            await query.answer()
+            return
+
+        rows = []
+        for it in items:
+            sid = str(it["_id"])
+            label = f"{it['country']} | {it['category_title']} — ₹{float(it['price']):.0f}"
+            rows.append([btn(label, f"buyacc:{sid}")])
+        rows.append([btn("⬅️ Back", "home")])
+        await query.message.edit_text(
+            "🛒 **Available Accounts (Select to Buy):**",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+        await query.answer()
+
+    elif data.startswith("buyacc:"):
+        sid = data.split(":", 1)[1]
+        acc = get_stock_by_id(sid)
+        if not acc or acc.get("status") != "available":
+            await query.answer("Account already sold or unavailable", show_alert=True)
+            return
+
+        price = float(acc["price"])
+        u = get_or_create_user(uid)
+        if float(u.get("balance", 0.0)) < price:
+            await query.message.edit_text(
+                f"❌ **Insufficient Wallet Balance!**\n\n"
+                f"• Item: `{acc['country']} | {acc['category_title']}`\n"
+                f"• Price: `₹{price:.2f}`\n"
+                f"• Your Balance: `₹{u.get('balance', 0.0):.2f}`\n\n"
+                "Pehle QR scan karke deposit karein:",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [btn("💳 Deposit via QR / UTR", "deposit:start")],
+                        [btn("⬅️ Back", "shop:list")],
+                    ]
+                ),
+            )
+            await query.answer()
+            return
+
+        if not deduct_balance(uid, price):
+            await query.answer("Balance deduction failed", show_alert=True)
+            return
+
+        claimed = claim_specific_account(sid, uid)
+        if not claimed:
+            add_balance(uid, price)
+            await query.message.edit_text(
+                "⚠️ Ye account abhi kisi aur ne le liya, aapka balance wapas add kar diya gaya hai.",
+                reply_markup=home_keyboard(uid),
+            )
+            await query.answer()
+            return
+
+        order_id = create_order_record(uid, claimed)
+        await query.message.edit_text(
+            f"✅ **Account Purchased!**\n\n"
+            f"• **Order ID:** `{order_id}`\n"
+            f"• **Phone Number:** `{claimed['phone']}`\n"
+            f"• **Country/Type:** `{claimed['country']} | {claimed['category_title']}`\n"
+            f"• **Paid:** `₹{price:.2f}`\n\n"
+            "Number apne device me daal kar OTP bhejein, phir **Get OTP & 2FA** dabayein:",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [btn("📩 Get OTP & 2FA", f"getotp:{sid}")],
+                    [btn("🏠 Main Menu", "home")],
+                ]
+            ),
+        )
+        await query.answer()
+
+    elif data == "orders:list":
+        orders = list_user_orders(uid)
+        if not orders:
+            await query.message.edit_text(
+                "📦 Aapne abhi tak koi account buy nahi kiya hai.",
+                reply_markup=InlineKeyboardMarkup([[btn("⬅️ Back", "home")]]),
+            )
+            await query.answer()
+            return
+
+        rows = []
+        for o in orders:
+            rows.append([btn(f"📱 {o['phone']} (₹{o['price']:.0f})", f"getotp:{o['stock_id']}")])
+        rows.append([btn("⬅️ Back", "home")])
+        await query.message.edit_text(
+            "📦 **My Orders (Tap to Get OTP & 2FA):**",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+        await query.answer()
+
+    elif data.startswith("getotp:"):
+        stock_id = data.split(":", 1)[1]
+        acc = get_stock_by_id(stock_id)
+        if not acc or (acc.get("buyer_id") != uid and uid != Config.ADMIN_ID):
+            await query.answer("Access denied", show_alert=True)
             return
 
         await query.answer("Fetching OTP & 2FA...")
         try:
-            otp_code, raw_text, password_2fa = await fetch_latest_otp_and_2fa(acc)
+            otp_code, raw_text, pw_2fa = await fetch_latest_otp_and_2fa(acc)
         except Exception as e:
-            await query.message.reply_text(f"❌ Error fetching OTP:\n`{e}`")
+            await query.message.reply_text(f"❌ Error: `{e}`")
             return
 
-        two_fa_display = f"`{password_2fa}`" if password_2fa else "`Not Set`"
-        if otp_code:
-            msg = (
-                f"🔑 **Login Details (`{acc.get('phone')}`)**\n\n"
-                f"• **OTP Code:** `{otp_code}`\n"
-                f"• **2FA Password:** {two_fa_display}\n\n"
-                f"📩 _777000 Message:_ `{raw_text[:250]}`"
-            )
-        else:
-            msg = (
-                f"⚠️ **5-digit OTP nahi mila (`{acc.get('phone')}`)**\n"
-                f"• **2FA Password:** {two_fa_display}\n\n"
-                f"📩 _Latest 777000 Message:_ `{raw_text[:250] or 'Empty'}`"
-            )
+        pw_text = f"`{pw_2fa}`" if pw_2fa else "`Not Set`"
+        await query.message.reply_text(
+            f"🔑 **Account Credentials (`{acc['phone']}`)**\n\n"
+            f"• **OTP:** `{otp_code or 'Not found yet'}`\n"
+            f"• **2FA Password:** {pw_text}\n"
+            f"📩 `{raw_text[:200]}`"
+        )
 
-        await query.message.reply_text(msg)
+    elif data == "admin:add_start" and uid == Config.ADMIN_ID:
+        await cleanup_admin_client(uid)
+        ADMIN_STATE[uid] = {"step": "country"}
+        await query.message.edit_text(
+            "🌍 **Add Stock (Step 1/5)**\nCountry ka naam bhejein (jaise `India`, `United States`, `Bangladesh`):"
+        )
+        await query.answer()
 
-    elif data.startswith("avail:"):
-        acc_id = data.split(":", 1)[1]
-        set_account_status(acc_id, "available")
-        await query.answer("Marked as Available")
-        query.data = "list_accounts"
-        await callback_handler(_, query)
+    elif data.startswith("utr:ok:") and uid == Config.ADMIN_ID:
+        utr_id = data.split(":", 2)[2]
+        req = get_utr_by_id(utr_id)
+        if req and req.get("status") == "pending":
+            set_utr_status(utr_id, "approved")
+            add_balance(int(req["user_id"]), float(req["amount"]))
+            await query.message.edit_text(f"✅ Approved UTR `{req['utr']}` (+₹{req['amount']:.2f})")
+            await app.send_message(int(req["user_id"]), f"✅ Aapka UTR `{req['utr']}` approve ho gaya! `₹{req['amount']:.2f}` wallet me add ho gaye.")
+        await query.answer("Approved")
 
-    elif data.startswith("del:"):
-        acc_id = data.split(":", 1)[1]
-        delete_account_by_id(acc_id)
-        await query.answer("Deleted from MongoDB")
-        query.data = "list_accounts"
-        await callback_handler(_, query)
+    elif data.startswith("utr:no:") and uid == Config.ADMIN_ID:
+        utr_id = data.split(":", 2)[2]
+        req = get_utr_by_id(utr_id)
+        if req and req.get("status") == "pending":
+            set_utr_status(utr_id, "rejected")
+            await query.message.edit_text(f"❌ Rejected UTR `{req['utr']}`")
+            await app.send_message(int(req["user_id"]), f"❌ Aapka UTR `{req['utr']}` reject kar diya gaya hai.")
+        await query.answer("Rejected")
 
 
 if __name__ == "__main__":
