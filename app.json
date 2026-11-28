@@ -1,7 +1,7 @@
 {
   "name": "TG Session Vault Bot",
   "description": "Telegram account vault with phone+OTP+2FA login, encrypted MongoDB storage, and instant OTP + 2FA fetcher.",
-  "repository": "https://github.com/YOUR_USERNAME/tg-session-vault-bot",
+  "repository": "https://github.com/Simple-Boy-1k/Tg-account-store",
   "keywords": ["telegram", "pyrogram", "mongodb", "heroku"],
   "env": {
     "API_ID": {
