@@ -31,7 +31,7 @@ from db import (
     set_utr_status,
     submit_utr_request,
 )
-from qr_utils import generate_upi_qr_bytes
+from qr import generate_upi_qr_bytes
 
 app = Client(
     "account_store_bot",
@@ -151,12 +151,10 @@ async def text_router(_, message):
     if txt.startswith("/"):
         return
 
-    # Admin flows
     if uid == Config.ADMIN_ID and uid in ADMIN_STATE:
         st = ADMIN_STATE[uid]
         step = st["step"]
 
-        # Set custom price for a specific account
         if step == "set_item_price":
             try:
                 new_price = float(txt)
@@ -181,7 +179,6 @@ async def text_router(_, message):
                 )
             return
 
-        # Add account stock flow
         if step == "country":
             st["country"] = txt
             st["step"] = "category"
@@ -302,7 +299,6 @@ async def text_router(_, message):
             )
             return
 
-    # User deposit & UTR flow
     if uid in USER_STATE:
         ust = USER_STATE[uid]
         if ust["step"] == "deposit_amount":
