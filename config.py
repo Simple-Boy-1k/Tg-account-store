@@ -19,4 +19,8 @@ class Config:
 
     QR_GATEWAY_URL = os.environ.get("QR_GATEWAY_URL", "").strip()
     PAYMENT_VERIFY_URL = os.environ.get("PAYMENT_VERIFY_URL", "").strip()
+    FAM_API_KEY = os.environ.get(
+        "FAM_API_KEY",
+        "Fam_ca59dd7923ed106297991a6143dc0c9b557b4df4",
+    ).strip()
     WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
