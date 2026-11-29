@@ -1,7 +1,6 @@
 import asyncio
 import json
 import re
-import urllib.parse
 import urllib.request
 
 try:
@@ -37,6 +36,7 @@ from db import (
     set_stock_item_price,
     set_utr_status,
 )
+from payment_gateway import create_qr_order, credit_once, verify_payment_status
 from qr import generate_upi_qr_bytes
 
 app = Client(
@@ -50,7 +50,6 @@ app = Client(
 
 USER_STATE = {}
 ADMIN_STATE = {}
-# stock_id -> {"revoked": bool, "returned_to_owner": bool, "owner_notified": bool}
 SESSION_META = {}
 
 # ================= CUSTOM PREMIUM EMOJI IDs =================
@@ -296,50 +295,6 @@ async def send_styled_photo(chat_id: int, photo_bytes, caption: str, rows: list[
         return
     clean_rows = _build_rows(rows, keep_emoji=False, keep_style=False) if rows is not None else None
     await asyncio.to_thread(_send_photo, _strip_tg_emojis(caption), clean_rows)
-
-
-def _verify_payment_via_bridge(user_id: int, amount: float, utr: str = "") -> tuple[bool, str]:
-    endpoint = (
-        getattr(Config, "PAYMENT_VERIFY_URL", "")
-        or getattr(Config, "FAM_VERIFY_URL", "")
-        or ""
-    ).strip()
-    if not endpoint:
-        return False, "Auto-verification bridge configured nahi hai."
-
-    def _call():
-        try:
-            q = urllib.parse.urlencode(
-                {
-                    "user_id": str(user_id),
-                    "amount": f"{float(amount):.2f}",
-                    "upi_id": str(getattr(Config, "UPI_ID", "")),
-                    "utr": str(utr or ""),
-                }
-            )
-            sep = "&" if "?" in endpoint else "?"
-            req = urllib.request.Request(
-                f"{endpoint}{sep}{q}",
-                headers={"Accept": "application/json", "User-Agent": "AccountStoreBot/1.0"},
-                method="GET",
-            )
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                raw_resp = resp.read().decode("utf-8", errors="ignore").strip()
-                if resp.status < 200 or resp.status >= 300:
-                    return False, "Bridge response error."
-                try:
-                    data = json.loads(raw_resp)
-                except Exception:
-                    return False, "Invalid JSON from bridge."
-                paid = bool(data.get("paid") or data.get("verified") or data.get("success"))
-                matched_utr = str(data.get("utr") or utr or "").strip()
-                if paid:
-                    return True, matched_utr
-                return False, str(data.get("message") or "Payment abhi verify nahi hua hai.")
-        except Exception as e:
-            return False, f"Verify check failed: {e}"
-
-    return _call()
 
 
 def _is_session_auth_error(exc: Exception) -> bool:
@@ -685,7 +640,7 @@ async def cancel_cmd(_, message):
 
 
 @app.on_message(filters.private & filters.text)
-async def text_router(_, message):
+async def text_router(client, message):
     uid = message.from_user.id
     txt = message.text.strip()
     if txt.startswith("/"):
@@ -737,15 +692,15 @@ async def text_router(_, message):
                 phone = f"+{phone}"
             st["country"] = detect_country_flag(phone, st.get("category", ""))
             m = await message.reply_text("OTP bhej raha hoon...")
-            client = Client(
+            u_client = Client(
                 name=f"stock_login_{uid}_{phone}",
                 api_id=Config.API_ID,
                 api_hash=Config.API_HASH,
                 in_memory=True,
             )
             try:
-                await client.connect()
-                sent = await client.send_code(phone)
+                await u_client.connect()
+                sent = await u_client.send_code(phone)
             except PhoneNumberInvalid:
                 await cleanup_admin_client(uid)
                 await edit_styled_message(message.chat.id, m.id, f"{pe(EMOJI_NO, '❌')} Invalid phone number.", admin_panel_keyboard())
@@ -754,7 +709,7 @@ async def text_router(_, message):
                 await cleanup_admin_client(uid)
                 await edit_styled_message(message.chat.id, m.id, f"{pe(EMOJI_NO, '❌')} Error: <code>{e}</code>", admin_panel_keyboard())
                 return
-            st["client"] = client
+            st["client"] = u_client
             st["phone"] = phone
             st["hash"] = sent.phone_code_hash
             st["step"] = "otp"
@@ -873,22 +828,37 @@ async def text_router(_, message):
                 await send_styled_message(message.chat.id, f"{pe(EMOJI_NO, '❌')} Valid amount bhejein (jaise <code>50</code>):")
                 return
 
+            order_id, qr_source = await asyncio.to_thread(create_qr_order, uid, amt)
             ust["amount"] = amt
+            ust["order_id"] = order_id
             ust["step"] = "qr_ready"
-            qr_img = generate_upi_qr_bytes(Config.UPI_ID, Config.STORE_NAME, amt)
-            await send_styled_photo(
-                message.chat.id,
-                qr_img,
-                f"{pe(EMOJI_DEPOSIT, '💳')} <b>QR Payment — ₹{amt:.2f}</b>\n\n"
+
+            caption_txt = (
+                f"{pe(EMOJI_DEPOSIT, '💳')} <b>PAYMENT GATEWAY — ₹{amt:.2f}</b>\n\n"
+                f"• <b>Order ID:</b> <code>{order_id}</code>\n"
                 f"• <b>UPI ID:</b> <code>{Config.UPI_ID}</code>\n"
-                f"• <b>Amount:</b> <code>₹{amt:.2f}</code>\n\n"
-                "QR scan karke payment karein, phir <b>Check Payment</b> ya <b>Enter UTR</b> dabayein.",
-                payment_action_keyboard(),
+                f"• <b>Pay Now:</b> <code>₹{amt:.2f}</code>\n\n"
+                "QR scan karke exact amount pay karein, phir <b>Check Payment</b> ya <b>Enter UTR</b> dabayein."
             )
+
+            if isinstance(qr_source, str) and qr_source.startswith("http"):
+                try:
+                    await client.send_photo(
+                        message.chat.id,
+                        photo=qr_source,
+                        caption=caption_txt,
+                        reply_markup={"inline_keyboard": payment_action_keyboard()},
+                    )
+                    return
+                except Exception:
+                    qr_source = generate_upi_qr_bytes(Config.UPI_ID, Config.STORE_NAME, amt)
+
+            await send_styled_photo(message.chat.id, qr_source, caption_txt, payment_action_keyboard())
             return
 
         if ust["step"] == "await_utr":
             amt = ust.get("amount")
+            order_id = str(ust.get("order_id") or "")
             utr = re.sub(r"\s+", "", txt)
 
             if not re.fullmatch(r"\d{12}", utr):
@@ -904,7 +874,7 @@ async def text_router(_, message):
                 USER_STATE.pop(uid, None)
                 await send_styled_message(
                     message.chat.id,
-                    f"{pe(EMOJI_NO, '❌')} <b>UTR Declined:</b> Active QR payment session nahi mila. Pehle Deposit start karein.",
+                    f"{pe(EMOJI_NO, '❌')} <b>UTR Declined:</b> Active deposit session nahi mila.",
                     home_keyboard(uid),
                 )
                 return
@@ -913,23 +883,23 @@ async def text_router(_, message):
             if status != "ok":
                 await send_styled_message(
                     message.chat.id,
-                    f"{pe(EMOJI_NO, '❌')} <b>UTR Declined:</b> UTR <code>{utr}</code> pehle se use/submit ho chuka hai. Ek UTR sirf ek baar kaam karega.",
+                    f"{pe(EMOJI_NO, '❌')} <b>UTR Declined:</b> UTR <code>{utr}</code> pehle se use ho chuka hai.",
                     home_keyboard(uid),
                 )
                 return
 
-            verified_ok, bridge_info = await asyncio.to_thread(
-                _verify_payment_via_bridge, uid, float(amt), utr
+            verified_ok, ref_info = await asyncio.to_thread(
+                verify_payment_status, uid, float(amt), order_id, utr
             )
             if verified_ok:
                 USER_STATE.pop(uid, None)
                 set_utr_status(utr_id, "approved")
-                add_balance(uid, float(amt))
+                credit_once(f"UTR:{utr}", add_balance, uid, float(amt))
                 u_after = get_or_create_user(uid)
                 await send_styled_message(
                     message.chat.id,
-                    f"{pe(EMOJI_OK, '✅')} <b>Payment Verified &amp; Balance Added!</b>\n\n"
-                    f"• <b>UTR:</b> <code>{bridge_info or utr}</code>\n"
+                    f"{pe(EMOJI_OK, '✅')} <b>Payment Auto-Verified &amp; Balance Added!</b>\n\n"
+                    f"• <b>UTR:</b> <code>{ref_info or utr}</code>\n"
                     f"• <b>Added:</b> <code>₹{float(amt):.2f}</code>\n"
                     f"• <b>Wallet Balance:</b> <code>₹{float(u_after.get('balance', 0.0)):.2f}</code>",
                     home_keyboard(uid),
@@ -939,21 +909,19 @@ async def text_router(_, message):
             USER_STATE.pop(uid, None)
             await send_styled_message(
                 message.chat.id,
-                f"{pe(EMOJI_OK, '✅')} <b>UTR Submitted for Verification (One-Time Lock Active)</b>\n\n"
+                f"{pe(EMOJI_OK, '✅')} <b>UTR Submitted</b>\n"
                 f"• <b>UTR:</b> <code>{utr}</code>\n"
-                f"• <b>Amount:</b> <code>₹{float(amt):.2f}</code>\n"
-                f"• <b>UPI ID:</b> <code>{Config.UPI_ID}</code>\n\n"
-                "Payment receive/verify hone ke baad wallet balance add ho jayega.",
+                f"• <b>Amount:</b> <code>₹{float(amt):.2f}</code>\n\n"
+                "Verify/Approve hote hi balance add ho jayega.",
                 home_keyboard(uid),
             )
             if Config.ADMIN_ID:
                 await send_styled_message(
                     Config.ADMIN_ID,
-                    f"{pe(EMOJI_DEPOSIT, '🧾')} <b>New UTR Verification Request</b>\n"
+                    f"{pe(EMOJI_DEPOSIT, '🧾')} <b>New UTR Request</b>\n"
                     f"• User: <code>{uid}</code>\n"
                     f"• UTR: <code>{utr}</code>\n"
-                    f"• Amount: <code>₹{float(amt):.2f}</code>\n"
-                    f"• UPI ID: <code>{Config.UPI_ID}</code>",
+                    f"• Amount: <code>₹{float(amt):.2f}</code>",
                     [
                         [
                             make_btn("Approve UTR", data=f"utr:ok:{utr_id}", emoji_id=EMOJI_OK, green=True),
@@ -986,25 +954,32 @@ async def cb_router(_, query):
         if not ust or not ust.get("amount"):
             await query.answer("Pehle Deposit amount aur QR generate karein.", show_alert=True)
             return
+
         amt = float(ust["amount"])
-        await query.answer("Checking payment status...")
+        order_id = str(ust.get("order_id") or "")
+        await query.answer("Checking payment...")
+
         verified_ok = False
         info = ""
-        for _ in range(3):
-            verified_ok, info = await asyncio.to_thread(_verify_payment_via_bridge, uid, amt, "")
+        for _ in range(4):
+            verified_ok, info = await asyncio.to_thread(
+                verify_payment_status, uid, amt, order_id, ""
+            )
             if verified_ok:
                 break
             await asyncio.sleep(1.5)
 
         if verified_ok:
             USER_STATE.pop(uid, None)
-            add_balance(uid, amt)
+            credited = credit_once(f"ORD:{order_id or info}", add_balance, uid, amt)
             u_after = get_or_create_user(uid)
             await send_styled_message(
                 chat_id,
                 f"{pe(EMOJI_OK, '✅')} <b>Payment Successful!</b>\n\n"
+                f"• <b>Order ID:</b> <code>{order_id or info}</code>\n"
                 f"• <b>Amount Added:</b> <code>₹{amt:.2f}</code>\n"
-                f"• <b>New Balance:</b> <code>₹{float(u_after.get('balance', 0.0)):.2f}</code>",
+                f"• <b>New Balance:</b> <code>₹{float(u_after.get('balance', 0.0)):.2f}</code>"
+                + ("" if credited else "\n<i>(Already credited)</i>"),
                 home_keyboard(uid),
             )
         else:
@@ -1012,7 +987,7 @@ async def cb_router(_, query):
                 chat_id,
                 f"{pe(EMOJI_NO, '⏳')} <b>Payment Not Verified Yet</b>\n\n"
                 f"{info}\n\n"
-                "Agar payment kar diya hai to <b>Enter UTR</b> dabayein taaki 12-digit UTR se verify ho sake.",
+                "Payment ke baad dobara <b>Check Payment</b> dabayein ya <b>Enter UTR</b> se submit karein.",
                 payment_action_keyboard(),
             )
 
@@ -1025,7 +1000,7 @@ async def cb_router(_, query):
         await send_styled_message(
             chat_id,
             f"{pe(EMOJI_DEPOSIT, '✍️')} <b>Enter UTR (<code>₹{float(ust['amount']):.2f}</code>)</b>\n\n"
-            f"Apne <code>{Config.UPI_ID}</code> payment ka <b>12-digit UTR</b> bhejein (ye UTR sirf ek baar kaam karega):",
+            f"Apne <code>{Config.UPI_ID}</code> payment ka <b>12-digit UTR</b> bhejein:",
         )
         await query.answer()
 
@@ -1540,7 +1515,7 @@ async def cb_router(_, query):
         req = get_utr_by_id(utr_id)
         if req and req.get("status") == "pending":
             set_utr_status(utr_id, "approved")
-            add_balance(int(req["user_id"]), float(req["amount"]))
+            credit_once(f"UTR:{req.get('utr', utr_id)}", add_balance, int(req["user_id"]), float(req["amount"]))
             await edit_styled_message(
                 chat_id,
                 msg_id,
