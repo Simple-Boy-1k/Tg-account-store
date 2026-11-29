@@ -8,6 +8,20 @@ from qr import generate_upi_qr_bytes
 CREDITED_REFS = set()
 
 
+def _auth_headers(extra: dict | None = None) -> dict:
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "PaymentModule/1.0",
+    }
+    api_key = str(getattr(Config, "FAM_API_KEY", "") or "").strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+        headers["X-API-Key"] = api_key
+    if extra:
+        headers.update(extra)
+    return headers
+
+
 def create_qr_order(user_id: int, amount: float):
     fallback_order_id = f"ORD{user_id}{int(time.time())}"
     gateway_url = (
@@ -18,17 +32,20 @@ def create_qr_order(user_id: int, amount: float):
 
     if gateway_url:
         try:
-            q = urllib.parse.urlencode(
-                {
-                    "upi": str(getattr(Config, "UPI_ID", "")),
-                    "amount": f"{float(amount):.2f}",
-                    "user_id": str(user_id),
-                }
-            )
+            params = {
+                "upi": str(getattr(Config, "UPI_ID", "")),
+                "amount": f"{float(amount):.2f}",
+                "user_id": str(user_id),
+            }
+            api_key = str(getattr(Config, "FAM_API_KEY", "") or "").strip()
+            if api_key:
+                params["api_key"] = api_key
+
+            q = urllib.parse.urlencode(params)
             sep = "&" if "?" in gateway_url else "?"
             req = urllib.request.Request(
                 f"{gateway_url}{sep}{q}",
-                headers={"Accept": "application/json", "User-Agent": "PaymentModule/1.0"},
+                headers=_auth_headers(),
                 method="GET",
             )
             with urllib.request.urlopen(req, timeout=8) as resp:
@@ -62,19 +79,22 @@ def verify_payment_status(user_id: int, amount: float, order_id: str = "", utr: 
         return False, "Gateway verify URL configured nahi hai."
 
     try:
-        q = urllib.parse.urlencode(
-            {
-                "user_id": str(user_id),
-                "amount": f"{float(amount):.2f}",
-                "upi_id": str(getattr(Config, "UPI_ID", "")),
-                "order_id": str(order_id or ""),
-                "utr": str(utr or ""),
-            }
-        )
+        params = {
+            "user_id": str(user_id),
+            "amount": f"{float(amount):.2f}",
+            "upi_id": str(getattr(Config, "UPI_ID", "")),
+            "order_id": str(order_id or ""),
+            "utr": str(utr or ""),
+        }
+        api_key = str(getattr(Config, "FAM_API_KEY", "") or "").strip()
+        if api_key:
+            params["api_key"] = api_key
+
+        q = urllib.parse.urlencode(params)
         sep = "&" if "?" in endpoint else "?"
         req = urllib.request.Request(
             f"{endpoint}{sep}{q}",
-            headers={"Accept": "application/json", "User-Agent": "PaymentModule/1.0"},
+            headers=_auth_headers(),
             method="GET",
         )
         with urllib.request.urlopen(req, timeout=8) as resp:
@@ -82,6 +102,8 @@ def verify_payment_status(user_id: int, amount: float, order_id: str = "", utr: 
             if resp.status < 200 or resp.status >= 300:
                 return False, "Gateway response error."
             data = json.loads(raw_resp)
+            if isinstance(data.get("data"), dict):
+                data = {**data.get("data"), **data}
 
             status_str = str(data.get("status") or "").strip().lower()
             paid = bool(
