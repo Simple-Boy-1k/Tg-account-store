@@ -51,6 +51,7 @@ app = Client(
 USER_STATE = {}
 ADMIN_STATE = {}
 SESSION_META = {}
+WALLET_ACTIVITY = {}
 
 # ================= CUSTOM PREMIUM EMOJI IDs =================
 EMOJI_MAIN = "5447602197439218445"
@@ -297,6 +298,56 @@ async def send_styled_photo(chat_id: int, photo_bytes, caption: str, rows: list[
     await asyncio.to_thread(_send_photo, _strip_tg_emojis(caption), clean_rows)
 
 
+def _record_activity(user_id: int, act_type: str, delta: float):
+    u = get_or_create_user(int(user_id)) or {}
+    after_bal = float(u.get("balance", 0.0))
+    bucket = WALLET_ACTIVITY.setdefault(int(user_id), [])
+    bucket.insert(
+        0,
+        {
+            "type": str(act_type),
+            "delta": float(delta),
+            "after": after_bal,
+        },
+    )
+    WALLET_ACTIVITY[int(user_id)] = bucket[:20]
+
+
+def _add_balance_logged(user_id: int, amount: float):
+    add_balance(int(user_id), float(amount))
+    _record_activity(int(user_id), "Deposit", abs(float(amount)))
+
+
+def _deduct_balance_logged(user_id: int, amount: float) -> bool:
+    ok = deduct_balance(int(user_id), float(amount))
+    if ok:
+        _record_activity(int(user_id), "Purchase", -abs(float(amount)))
+    return ok
+
+
+def _format_wallet_text(uid: int) -> str:
+    u = get_or_create_user(uid)
+    bal = float(u.get("balance", 0.0))
+    activities = WALLET_ACTIVITY.get(int(uid), [])[:10]
+
+    lines = [
+        f"{pe(EMOJI_WALLET, '👛')} <b>My Wallet</b>\n",
+        f"<b>Available Balance:</b> <code>₹{bal:.2f}</code>\n",
+        "<b>Recent Activity</b>",
+    ]
+    if not activities:
+        lines.append("<i>Abhi koi recent activity nahi hai.</i>")
+    else:
+        for act in activities:
+            delta = float(act.get("delta", 0.0))
+            after = float(act.get("after", 0.0))
+            sign = "+" if delta >= 0 else "-"
+            lines.append(
+                f"{act.get('type', 'Activity')} {sign}<code>{abs(delta):.2f}</code> → <code>₹{after:.2f}</code>"
+            )
+    return "\n".join(lines)
+
+
 def _is_session_auth_error(exc: Exception) -> bool:
     if isinstance(exc, (AuthKeyUnregistered, AuthKeyDuplicated, SessionRevoked)):
         return True
@@ -371,6 +422,14 @@ def home_keyboard(user_id: int) -> list[list[dict]]:
     if is_owner(user_id):
         rows.append([make_btn("Admin Control", data="admin:panel", emoji_id=EMOJI_ADMIN, green=True)])
     return rows
+
+
+def wallet_keyboard() -> list[list[dict]]:
+    return [
+        [make_btn("Add Balance", data="deposit:start", emoji_id=EMOJI_DEPOSIT, green=True)],
+        [make_btn("Deposit History", data="orders:list", emoji_id=EMOJI_ORDERS, green=True)],
+        [make_btn("Back", data="home", emoji_id=EMOJI_BACK, green=True)],
+    ]
 
 
 def admin_panel_keyboard() -> list[list[dict]]:
@@ -894,7 +953,7 @@ async def text_router(client, message):
             if verified_ok:
                 USER_STATE.pop(uid, None)
                 set_utr_status(utr_id, "approved")
-                credit_once(f"UTR:{utr}", add_balance, uid, float(amt))
+                credit_once(f"UTR:{utr}", _add_balance_logged, uid, float(amt))
                 u_after = get_or_create_user(uid)
                 await send_styled_message(
                     message.chat.id,
@@ -971,7 +1030,7 @@ async def cb_router(_, query):
 
         if verified_ok:
             USER_STATE.pop(uid, None)
-            credited = credit_once(f"ORD:{order_id or info}", add_balance, uid, amt)
+            credited = credit_once(f"ORD:{order_id or info}", _add_balance_logged, uid, amt)
             u_after = get_or_create_user(uid)
             await send_styled_message(
                 chat_id,
@@ -1058,15 +1117,11 @@ async def cb_router(_, query):
         await query.answer()
 
     elif data == "wallet:info":
-        u = get_or_create_user(uid)
         await edit_styled_message(
             chat_id,
             msg_id,
-            f"{pe(EMOJI_WALLET, '👛')} <b>My Wallet</b>\n• Balance: <code>₹{u.get('balance', 0.0):.2f}</code>",
-            [
-                [make_btn("Deposit", data="deposit:start", emoji_id=EMOJI_DEPOSIT, green=True)],
-                [make_btn("Back", data="home", emoji_id=EMOJI_BACK, green=True)],
-            ],
+            _format_wallet_text(uid),
+            wallet_keyboard(),
         )
         await query.answer()
 
@@ -1141,7 +1196,7 @@ async def cb_router(_, query):
                 await query.answer()
                 return
 
-            if not deduct_balance(uid, price):
+            if not _deduct_balance_logged(uid, price):
                 await query.answer("Balance deduction failed", show_alert=True)
                 return
 
@@ -1515,7 +1570,7 @@ async def cb_router(_, query):
         req = get_utr_by_id(utr_id)
         if req and req.get("status") == "pending":
             set_utr_status(utr_id, "approved")
-            credit_once(f"UTR:{req.get('utr', utr_id)}", add_balance, int(req["user_id"]), float(req["amount"]))
+            credit_once(f"UTR:{req.get('utr', utr_id)}", _add_balance_logged, int(req["user_id"]), float(req["amount"]))
             await edit_styled_message(
                 chat_id,
                 msg_id,
