@@ -7,13 +7,15 @@ class Config:
     BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
     ADMIN_ID = int(os.environ.get("ADMIN_ID", 0))
 
+    MONGO_URI = os.environ.get("MONGO_URI", "").strip()
+    MONGO_DB = os.environ.get("MONGO_DB", "account_store").strip()
+    ENCRYPTION_KEY = os.environ.get("ENCRYPTION_KEY", "").strip()
+
     UPI_ID = os.environ.get("UPI_ID", "")
     STORE_NAME = os.environ.get("STORE_NAME", "PANEL SHOP")
     SUPPORT_USERNAME = os.environ.get("SUPPORT_USERNAME", "")
     SUPPORT_URL = os.environ.get("SUPPORT_URL", "")
 
-    # Optional QR gateway endpoint (e.g. https://.../qr.php)
     QR_GATEWAY_URL = os.environ.get("QR_GATEWAY_URL", "").strip()
-    # Auto-verify endpoint (e.g. https://your-webhook-url.com/verify)
     PAYMENT_VERIFY_URL = os.environ.get("PAYMENT_VERIFY_URL", "").strip()
     WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
