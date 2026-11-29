@@ -8,7 +8,8 @@ class Config:
     ADMIN_ID = int(os.environ.get("ADMIN_ID", 0))
 
     MONGO_URI = os.environ.get("MONGO_URI", "").strip()
-    MONGO_DB = os.environ.get("MONGO_DB", "account_store").strip()
+    MONGO_DB_NAME = os.environ.get("MONGO_DB_NAME", os.environ.get("MONGO_DB", "account_store")).strip()
+    MONGO_DB = MONGO_DB_NAME
     ENCRYPTION_KEY = os.environ.get("ENCRYPTION_KEY", "").strip()
 
     UPI_ID = os.environ.get("UPI_ID", "")
