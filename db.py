@@ -1,3 +1,4 @@
+import re
 from datetime import datetime, timezone
 from bson import ObjectId
 from cryptography.fernet import Fernet
@@ -6,6 +7,10 @@ from config import Config
 
 _CLIENT = None
 _CLIENT_URI = None
+_S_KEYS = (
+    "encrypted_session", "enc_session", "session_string",
+    "session_str", "string_session", "session", "pyro_session",
+)
 
 
 def get_db():
@@ -52,15 +57,64 @@ def list_admins():
     return list(get_db()["admins"].find().sort("added_at", -1))
 
 
+def _phone_digits(doc: dict) -> str:
+    for k in ("phone", "phone_number", "number", "mobile", "tel"):
+        v = doc.get(k)
+        if v:
+            d = re.sub(r"\D", "", str(v))
+            if len(d) >= 7:
+                return d
+    return ""
+
+
+def _has_session(doc: dict) -> bool:
+    for k in _S_KEYS:
+        v = doc.get(k)
+        if isinstance(v, (bytes, bytearray)) and len(v) > 50:
+            return True
+        if isinstance(v, str) and len(v.strip()) > 50:
+            return True
+    return False
+
+
+def _ts(doc: dict) -> float:
+    for k in ("updated_at", "created_at"):
+        v = doc.get(k)
+        if hasattr(v, "timestamp"):
+            return v.timestamp()
+    return 0.0
+
+
+def _pick_unique_and_dups(docs: list) -> tuple[list, list]:
+    ranked = sorted(docs, key=lambda d: (1 if _has_session(d) else 0, _ts(d)), reverse=True)
+    kept, dups = [], []
+    seen_p, seen_u = set(), set()
+    for d in ranked:
+        pd = _phone_digits(d)
+        uid_s = str(d.get("tg_user_id") or "").strip()
+        if (pd and pd in seen_p) or (uid_s and uid_s in seen_u):
+            dups.append(d)
+            continue
+        if pd:
+            seen_p.add(pd)
+        if uid_s:
+            seen_u.add(uid_s)
+        kept.append(d)
+    return kept, dups
+
+
 def save_direct_account(
     phone: str, country_code: str, country: str, flag: str,
     tg_user_id: int, live_name: str, encrypted_session: str, encrypted_2fa: str = "",
 ) -> str:
     stock = get_db()["stock"]
-    conds = [{"phone": phone}]
-    if tg_user_id:
-        conds.insert(0, {"tg_user_id": tg_user_id})
-    existing = stock.find_one({"$or": conds})
+    digits = re.sub(r"\D", "", phone or "")
+    uid_s = str(tg_user_id or "").strip()
+    matches = []
+    for d in stock.find({"status": {"$nin": ["deleted"]}}):
+        if (uid_s and str(d.get("tg_user_id") or "").strip() == uid_s) or (digits and _phone_digits(d) == digits):
+            matches.append(d)
+    matches.sort(key=_ts, reverse=True)
     now = datetime.now(timezone.utc)
     fields = {
         "phone": phone, "country_code": country_code, "country": country,
@@ -69,19 +123,31 @@ def save_direct_account(
         "encrypted_session": encrypted_session, "encrypted_2fa": encrypted_2fa,
         "status": "available", "updated_at": now,
     }
-    if existing:
-        stock.update_one({"_id": existing["_id"]}, {"$set": fields})
-        return str(existing["_id"])
+    if matches:
+        keep_id = matches[0]["_id"]
+        stock.update_one({"_id": keep_id}, {"$set": fields})
+        for extra in matches[1:]:
+            stock.update_one({"_id": extra["_id"]}, {"$set": {"status": "duplicate", "updated_at": now}})
+        return str(keep_id)
     fields["created_at"] = now
     return str(stock.insert_one(fields).inserted_id)
 
 
 def list_active_accounts():
-    return list(
-        get_db()["stock"]
-        .find({"status": {"$nin": ["logged_out", "deleted"]}})
-        .sort("created_at", -1)
-    )
+    docs = list(get_db()["stock"].find({"status": {"$nin": ["logged_out", "deleted", "duplicate"]}}))
+    kept, _ = _pick_unique_and_dups(docs)
+    kept.sort(key=_ts, reverse=True)
+    return kept
+
+
+def dedupe_stock_db() -> tuple[int, int]:
+    stock = get_db()["stock"]
+    docs = list(stock.find({"status": {"$nin": ["logged_out", "deleted", "duplicate"]}}))
+    kept, dups = _pick_unique_and_dups(docs)
+    now = datetime.now(timezone.utc)
+    for d in dups:
+        stock.update_one({"_id": d["_id"]}, {"$set": {"status": "duplicate", "updated_at": now}})
+    return len(kept), len(dups)
 
 
 def get_stock_by_id(stock_id: str):
@@ -103,9 +169,18 @@ def update_live_name(stock_id: str, live_name: str):
 
 def mark_account_logged_out(stock_id: str):
     try:
-        get_db()["stock"].update_one(
-            {"_id": ObjectId(stock_id)},
-            {"$set": {"status": "logged_out", "logged_out_at": datetime.now(timezone.utc)}},
-        )
+        stock = get_db()["stock"]
+        target = stock.find_one({"_id": ObjectId(stock_id)})
+        if not target:
+            return
+        now = datetime.now(timezone.utc)
+        pd = _phone_digits(target)
+        uid_s = str(target.get("tg_user_id") or "").strip()
+        ids = [target["_id"]]
+        if pd or uid_s:
+            for d in stock.find({"status": {"$nin": ["logged_out", "deleted"]}}):
+                if (pd and _phone_digits(d) == pd) or (uid_s and str(d.get("tg_user_id") or "").strip() == uid_s):
+                    ids.append(d["_id"])
+        stock.update_many({"_id": {"$in": ids}}, {"$set": {"status": "logged_out", "logged_out_at": now}})
     except Exception:
         pass

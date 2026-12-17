@@ -3,10 +3,11 @@ import html
 import json
 import re
 import time
+import traceback
 import urllib.error
 import urllib.request
 from cryptography.fernet import Fernet
-from pyrogram import Client
+from pyrogram import Client, raw
 from pyrogram.errors import (
     AuthKeyUnregistered, SessionRevoked,
     UserDeactivated, UserDeactivatedBan,
@@ -315,10 +316,28 @@ async def fetch_live_name(doc: dict, force: bool = False):
         return fallback, None, "", s_msg
     cli = await _temp_client(sid, s_str)
     try:
-        await cli.connect()
-        me = await cli.get_me()
-        live = " ".join(filter(None, [me.first_name, me.last_name])).strip() or fallback
-        uname = f"@{me.username}" if getattr(me, "username", None) else ""
+        is_auth = await cli.connect()
+        if not is_auth:
+            LIVE_CACHE[sid] = (fallback, False, "", "NotAuthorized", now)
+            return fallback, False, "", "NotAuthorized"
+        first = last = uname_raw = ""
+        try:
+            res = await cli.invoke(raw.functions.users.GetUsers(id=[raw.types.InputUserSelf()]))
+            if res:
+                u = res[0]
+                first = getattr(u, "first_name", None) or ""
+                last = getattr(u, "last_name", None) or ""
+                uname_raw = getattr(u, "username", None) or ""
+        except (AuthKeyUnregistered, SessionRevoked, UserDeactivated, UserDeactivatedBan):
+            raise
+        except Exception as e_raw:
+            print(f"[LIVE_RAW_ERR] {sid}: {type(e_raw).__name__}: {e_raw}", flush=True)
+            me = await cli.get_me()
+            first = getattr(me, "first_name", None) or ""
+            last = getattr(me, "last_name", None) or ""
+            uname_raw = getattr(me, "username", None) or ""
+        live = " ".join(filter(None, [first, last])).strip() or fallback
+        uname = f"@{uname_raw}" if uname_raw else ""
         LIVE_CACHE[sid] = (live, True, uname, "", now)
         print(f"[LIVE_OK] {sid} -> {live}", flush=True)
         return live, True, uname, ""
@@ -328,12 +347,13 @@ async def fetch_live_name(doc: dict, force: bool = False):
         print(f"[LIVE_DEAD] {sid}: {err}", flush=True)
         return fallback, False, "", err
     except Exception as e:
-        err = type(e).__name__
-        print(f"[LIVE_ERR] {sid}: {err}: {e}", flush=True)
-        return fallback, None, "", err
+        detail = f"{type(e).__name__}: {str(e)[:60]}"
+        print(f"[LIVE_ERR] {sid}: {detail}", flush=True)
+        traceback.print_exc()
+        return fallback, None, "", detail
     finally:
         try:
-            if cli.is_connected:
+            if getattr(cli, "is_connected", False):
                 await cli.disconnect()
         except Exception:
             pass
@@ -358,10 +378,13 @@ async def fetch_otp_and_2fa(doc: dict):
         raise ValueError(s_msg)
     pw_2fa = get_2fa_plain(doc)
     cli = await _temp_client(str(doc["_id"]), s_str)
-    await cli.start()
     try:
+        is_auth = await cli.connect()
+        if not is_auth:
+            raise RuntimeError("Session expired or unauthorized")
+        await cli.initialize()
         me = await cli.get_me()
-        live = " ".join(filter(None, [me.first_name, me.last_name])).strip() or saved_display_name(doc)
+        live = " ".join(filter(None, [getattr(me, "first_name", ""), getattr(me, "last_name", "")])).strip() or saved_display_name(doc)
         uname = f"@{me.username}" if getattr(me, "username", None) else ""
         LIVE_CACHE[str(doc["_id"])] = (live, True, uname, "", time.time())
         otp_code, raw_text = None, ""
@@ -376,7 +399,10 @@ async def fetch_otp_and_2fa(doc: dict):
         return otp_code, raw_text, pw_2fa, live
     finally:
         try:
-            await cli.stop()
+            if getattr(cli, "is_initialized", False):
+                await cli.stop()
+            elif getattr(cli, "is_connected", False):
+                await cli.disconnect()
         except Exception:
             pass
 

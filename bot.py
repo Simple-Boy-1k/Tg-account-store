@@ -16,7 +16,7 @@ from pyrogram.errors import (
 from config import Config
 from crypto_utils import encrypt_text
 from db import (
-    add_admin, get_stock_by_id, is_admin, list_active_accounts,
+    add_admin, dedupe_stock_db, get_stock_by_id, is_admin, list_active_accounts,
     list_admins, mark_account_logged_out, remove_admin,
     save_direct_account, update_live_name,
 )
@@ -160,7 +160,7 @@ async def debugacc_cmd(_, message):
     for i, d in enumerate(docs[:3], 1):
         _, s_msg = inspect_session(d)
         try:
-            live, ok, _, err = await asyncio.wait_for(fetch_live_name(d, force=True), timeout=6.0)
+            live, ok, _, err = await asyncio.wait_for(fetch_live_name(d, force=True), timeout=10.0)
         except Exception as e:
             live, ok, err = saved_display_name(d), None, type(e).__name__
         keys = ", ".join(sorted(d.keys()))
@@ -306,9 +306,9 @@ async def handle_account_cb(uid: int, query, data: str):
     if cmd == "acc":
         await api_answer_cb(query.id)
         try:
-            live, ok, uname, err = await asyncio.wait_for(fetch_live_name(acc, force=True), timeout=6.0)
+            live, ok, uname, err = await asyncio.wait_for(fetch_live_name(acc, force=True), timeout=10.0)
         except Exception as e:
-            live, ok, uname, err = saved_display_name(acc), None, "", type(e).__name__
+            live, ok, uname, err = saved_display_name(acc), None, "", f"{type(e).__name__}: {str(e)[:60]}"
         if ok is True and live != acc.get("live_name"):
             await asyncio.to_thread(update_live_name, sid, live)
         _, c_name, flag = doc_country_info(acc)
@@ -479,6 +479,18 @@ async def cb_router(_, query):
         traceback.print_exc()
         print(f"[CB_ERR] uid={uid} data={data}: {type(e).__name__}: {e}", flush=True)
         await api_answer_cb(query.id, f"Error: {type(e).__name__}: {str(e)[:80]}", show_alert=True)
+
+
+@app.on_message(filters.private & filters.command("dedupe"))
+async def dedupe_cmd(_, message):
+    uid = message.from_user.id
+    if not is_owner(uid):
+        return
+    kept, marked = await asyncio.to_thread(dedupe_stock_db)
+    await api_send(
+        uid,
+        f"✅ <b>Dedupe Done</b>\n• Unique Active: <code>{kept}</code>\n• Duplicates Hidden: <code>{marked}</code>",
+    )
 
 
 if __name__ == "__main__":
