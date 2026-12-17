@@ -92,16 +92,22 @@ def short_label(flag: str, name: str, phone: str = "") -> str:
     raw = str(name or "").replace("⚠", "").replace("\ufe0f", "")
     raw = FLAG_RE.sub("", raw)
     clean = re.sub(r"\s+", " ", raw).strip()
-    if not clean:
-        digits = re.sub(r"\D", "", str(phone or ""))
-        clean = f"••{digits[-4:]}" if len(digits) >= 4 else "Account"
-    if len(clean) > 16:
-        clean = clean[:15] + "…"
-    return f"{flag} {clean}"
+    if phone:
+        p_digits = re.sub(r"\D", "", phone)
+        c_digits = re.sub(r"\D", "", clean)
+        if not clean or c_digits == p_digits:
+            return f"{flag} {phone}"
+        if len(clean) > 12:
+            clean = clean[:11].rstrip() + "…"
+        return f"{flag} {phone} • {clean}"
+    if len(clean) > 22:
+        clean = clean[:21].rstrip() + "…"
+    return f"{flag} {clean or 'Account'}"
 
 
 def btn(text: str, data: str = None, url: str = None, style: str = "success", emoji_id: str = None) -> dict:
-    b = {"text": str(text)}
+    clean_t = re.sub(r"[\r\n]+", " ", str(text or "")).strip() or "•"
+    b = {"text": clean_t}
     if url:
         b["url"] = str(url)
     else:
@@ -151,6 +157,18 @@ def _bot_api_sync(method: str, payload: dict, retries: int = 2) -> dict:
         return {"ok": False, "description": str(e)}
 
 
+async def api_answer_cb(cb_id: str, text: str = "", show_alert: bool = False) -> dict:
+    p = {"callback_query_id": str(cb_id)}
+    if text:
+        p["text"] = str(text)[:190]
+    if show_alert:
+        p["show_alert"] = True
+    try:
+        return await asyncio.to_thread(_bot_api_sync, "answerCallbackQuery", p, 0)
+    except Exception:
+        return {"ok": False}
+
+
 async def api_send(chat_id: int, text: str, kb: dict = None) -> dict:
     p = {"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
     if kb:
@@ -172,7 +190,9 @@ async def api_edit_id(chat_id: int, mid: int, text: str, kb: dict = None) -> dic
     return res if res.get("ok") else await api_send(chat_id, text, kb)
 
 
-async def api_edit_msg(msg, text: str, kb: dict = None) -> dict:
+async def api_edit_msg(msg, text: str, kb: dict = None, fallback_chat_id: int = None) -> dict:
+    if not msg:
+        return await api_send(fallback_chat_id, text, kb) if fallback_chat_id else {"ok": False}
     if getattr(msg, "photo", None):
         return await api_send(msg.chat.id, text, kb)
     return await api_edit_id(msg.chat.id, msg.id, text, kb)
@@ -320,12 +340,12 @@ async def fetch_live_name(doc: dict, force: bool = False):
 
 
 async def get_page_live_names(docs: list, force: bool = False) -> dict:
-    sem = asyncio.Semaphore(3)
+    sem = asyncio.Semaphore(4)
     async def _one(d):
         sid = str(d["_id"])
         async with sem:
             try:
-                res = await asyncio.wait_for(fetch_live_name(d, force=force), timeout=12.0)
+                res = await asyncio.wait_for(fetch_live_name(d, force=force), timeout=6.0)
             except Exception as e:
                 res = (saved_display_name(d), None, "", type(e).__name__)
             return sid, res
@@ -333,7 +353,9 @@ async def get_page_live_names(docs: list, force: bool = False) -> dict:
 
 
 async def fetch_otp_and_2fa(doc: dict):
-    s_str = get_session_plain(doc)
+    s_str, s_msg = inspect_session(doc)
+    if not s_str:
+        raise ValueError(s_msg)
     pw_2fa = get_2fa_plain(doc)
     cli = await _temp_client(str(doc["_id"]), s_str)
     await cli.start()
