@@ -1,403 +1,192 @@
-import base64
-import hashlib
-import os
-import threading
-import time
+from datetime import datetime, timezone
 from bson import ObjectId
-from pymongo import MongoClient
+from cryptography.fernet import Fernet
+from pymongo import MongoClient, ReturnDocument
+from pymongo.errors import DuplicateKeyError
 from config import Config
 
-_LOCK = threading.Lock()
-_MONGO_CLIENT = None
-_DB = None
-
-# Fallback in-memory stores agar MONGO_URI set na ho
-_MEM_USERS = {}
-_MEM_STOCK = {}
-_MEM_ORDERS = []
-_MEM_UTRS = {}
-_MEM_USED_UTRS = set()
-_MEM_META = {}
+_CLIENT = None
+_CLIENT_URI = None
 
 
 def get_db():
-    global _MONGO_CLIENT, _DB
-    if _DB is not None:
-        return _DB
-
-    uri = str(getattr(Config, "MONGO_URI", "") or os.environ.get("MONGO_URI", "")).strip()
-    db_name = str(
-        getattr(Config, "MONGO_DB_NAME", "")
-        or getattr(Config, "MONGO_DB", "")
-        or os.environ.get("MONGO_DB_NAME", "")
-        or os.environ.get("MONGO_DB", "account_store")
-    ).strip()
-
-    if not uri:
-        return None
-
-    with _LOCK:
-        if _DB is None:
-            _MONGO_CLIENT = MongoClient(uri, serverSelectionTimeoutMS=8000)
-            _DB = _MONGO_CLIENT[db_name]
-    return _DB
-
-
-def get_or_create_fernet_key() -> bytes:
-    """Fernet encryption ke liye 32-byte urlsafe base64 key banata ya return karta hai."""
-    raw_key = str(
-        getattr(Config, "ENCRYPTION_KEY", "")
-        or os.environ.get("ENCRYPTION_KEY", "")
-        or ""
-    ).strip()
-
-    if raw_key:
+    global _CLIENT, _CLIENT_URI
+    if not Config.MONGO_URI:
+        raise ValueError("MONGO_URI is missing in environment variables.")
+    if _CLIENT is None or _CLIENT_URI != Config.MONGO_URI:
+        _CLIENT = MongoClient(Config.MONGO_URI, serverSelectionTimeoutMS=8000)
+        _CLIENT_URI = Config.MONGO_URI
         try:
-            key_bytes = raw_key.encode("utf-8")
-            decoded = base64.urlsafe_b64decode(key_bytes)
-            if len(decoded) == 32:
-                return key_bytes
+            _CLIENT[Config.MONGO_DB_NAME]["used_utrs"].create_index("utr", unique=True)
         except Exception:
             pass
+    return _CLIENT[Config.MONGO_DB_NAME]
 
-    db = get_db()
-    if db is not None:
-        try:
-            doc = db["meta"].find_one({"_id": "fernet_key"})
-            if doc and doc.get("key"):
-                return str(doc["key"]).encode("utf-8")
-        except Exception:
-            pass
 
-    if "fernet_key" in _MEM_META:
-        return str(_MEM_META["fernet_key"]).encode("utf-8")
+def get_or_create_fernet_key() -> str:
+    if Config.FERNET_KEY and Config.FERNET_KEY.strip():
+        return Config.FERNET_KEY.strip()
+    meta = get_db()["store_meta"]
+    doc = meta.find_one({"_id": "encryption_key"})
+    if doc and doc.get("key"):
+        return doc["key"]
+    key = Fernet.generate_key().decode("utf-8")
+    meta.insert_one({"_id": "encryption_key", "key": key, "created_at": datetime.now(timezone.utc)})
+    return key
 
-    seed_source = (
-        raw_key
-        or str(getattr(Config, "BOT_TOKEN", "") or "")
-        or str(getattr(Config, "MONGO_URI", "") or "")
-        or "default_account_store_seed"
+
+def get_or_create_user(user_id: int, name: str = "User") -> dict:
+    users = get_db()["users"]
+    doc = users.find_one({"_id": user_id})
+    if not doc:
+        doc = {"_id": user_id, "name": name, "balance": 0.0, "created_at": datetime.now(timezone.utc)}
+        users.insert_one(doc)
+    return doc
+
+
+def add_balance(user_id: int, amount: float):
+    get_db()["users"].update_one({"_id": user_id}, {"$inc": {"balance": float(amount)}})
+
+
+def deduct_balance(user_id: int, amount: float) -> bool:
+    res = get_db()["users"].update_one(
+        {"_id": user_id, "balance": {"$gte": float(amount)}},
+        {"$inc": {"balance": -float(amount)}},
     )
-    digest = hashlib.sha256(seed_source.encode("utf-8")).digest()
-    generated_key = base64.urlsafe_b64encode(digest)
-
-    if db is not None:
-        try:
-            db["meta"].update_one(
-                {"_id": "fernet_key"},
-                {"$set": {"key": generated_key.decode("utf-8")}},
-                upsert=True,
-            )
-        except Exception:
-            pass
-    _MEM_META["fernet_key"] = generated_key.decode("utf-8")
-    return generated_key
+    return res.modified_count == 1
 
 
-def _to_object_id(val):
-    if isinstance(val, ObjectId):
-        return val
+def save_direct_account(
+    phone: str, country_code: str, country: str, flag: str,
+    tg_user_id: int, live_name: str, encrypted_session: str, encrypted_2fa: str = "",
+) -> str:
+    stock = get_db()["stock"]
+    conds = [{"phone": phone}]
+    if tg_user_id:
+        conds.insert(0, {"tg_user_id": tg_user_id})
+    existing = stock.find_one({"$or": conds})
+    now = datetime.now(timezone.utc)
+    fields = {
+        "phone": phone, "country_code": country_code, "country": country,
+        "flag": flag, "tg_user_id": tg_user_id, "live_name": live_name,
+        "first_name": live_name, "category_title": country,
+        "encrypted_session": encrypted_session, "encrypted_2fa": encrypted_2fa,
+        "status": "available", "updated_at": now,
+    }
+    if existing:
+        stock.update_one({"_id": existing["_id"]}, {"$set": fields})
+        return str(existing["_id"])
+    fields["price"] = 0.0
+    fields["access_users"] = []
+    fields["created_at"] = now
+    return str(stock.insert_one(fields).inserted_id)
+
+
+def list_active_accounts():
+    return list(
+        get_db()["stock"]
+        .find({"status": {"$nin": ["logged_out", "deleted"]}})
+        .sort("created_at", -1)
+    )
+
+
+def get_stock_by_id(stock_id: str):
     try:
-        return ObjectId(str(val))
+        return get_db()["stock"].find_one({"_id": ObjectId(stock_id)})
     except Exception:
         return None
 
 
-def get_or_create_user(user_id: int, name: str = "User") -> dict:
-    uid = int(user_id)
-    clean_name = str(name or "User").strip() or "User"
-    db = get_db()
-
-    if db is not None:
-        existing = db["users"].find_one({"user_id": uid})
-        if existing:
-            if name and existing.get("name") != clean_name:
-                db["users"].update_one({"user_id": uid}, {"$set": {"name": clean_name}})
-                existing["name"] = clean_name
-            return existing
-        doc = {
-            "user_id": uid,
-            "name": clean_name,
-            "balance": 0.0,
-            "created_at": int(time.time()),
-        }
-        db["users"].insert_one(doc)
-        return doc
-
-    with _LOCK:
-        if uid not in _MEM_USERS:
-            _MEM_USERS[uid] = {
-                "user_id": uid,
-                "name": clean_name,
-                "balance": 0.0,
-                "created_at": int(time.time()),
-            }
-        elif name:
-            _MEM_USERS[uid]["name"] = clean_name
-        return dict(_MEM_USERS[uid])
-
-
-def add_balance(user_id: int, amount: float) -> float:
-    uid = int(user_id)
-    amt = round(float(amount), 2)
-    if amt <= 0:
-        u = get_or_create_user(uid)
-        return float(u.get("balance", 0.0))
-
-    get_or_create_user(uid)
-    db = get_db()
-    if db is not None:
-        res = db["users"].find_one_and_update(
-            {"user_id": uid},
-            {"$inc": {"balance": amt}},
-            return_document=True,
+def update_live_name(stock_id: str, live_name: str):
+    try:
+        get_db()["stock"].update_one(
+            {"_id": ObjectId(stock_id)},
+            {"$set": {"live_name": live_name, "first_name": live_name, "updated_at": datetime.now(timezone.utc)}},
         )
-        return round(float((res or {}).get("balance", 0.0)), 2)
-
-    with _LOCK:
-        cur = float(_MEM_USERS[uid].get("balance", 0.0))
-        _MEM_USERS[uid]["balance"] = round(cur + amt, 2)
-        return float(_MEM_USERS[uid]["balance"])
-
-
-def deduct_balance(user_id: int, amount: float) -> bool:
-    uid = int(user_id)
-    amt = round(float(amount), 2)
-    if amt <= 0:
-        return True
-
-    get_or_create_user(uid)
-    db = get_db()
-    if db is not None:
-        res = db["users"].find_one_and_update(
-            {"user_id": uid, "balance": {"$gte": amt - 1e-9}},
-            {"$inc": {"balance": -amt}},
-            return_document=True,
-        )
-        return res is not None
-
-    with _LOCK:
-        cur = float(_MEM_USERS[uid].get("balance", 0.0))
-        if cur + 1e-9 < amt:
-            return False
-        _MEM_USERS[uid]["balance"] = round(max(0.0, cur - amt), 2)
-        return True
-
-
-def add_stock_item(
-    country: str,
-    category_title: str,
-    price: float,
-    phone: str,
-    tg_user_id: int,
-    encrypted_session: str,
-    encrypted_2fa: str = "",
-) -> str:
-    doc = {
-        "country": str(country or "🌐"),
-        "category_title": str(category_title or "Account").strip(),
-        "price": round(float(price), 2),
-        "phone": str(phone or "").strip(),
-        "tg_user_id": int(tg_user_id or 0),
-        "encrypted_session": str(encrypted_session or ""),
-        "encrypted_2fa": str(encrypted_2fa or ""),
-        "status": "available",
-        "buyer_id": None,
-        "created_at": int(time.time()),
-    }
-    db = get_db()
-    if db is not None:
-        ins = db["stock"].insert_one(doc)
-        return str(ins.inserted_id)
-
-    sid = f"STK{int(time.time() * 1000)}"
-    doc["_id"] = sid
-    with _LOCK:
-        _MEM_STOCK[sid] = doc
-    return sid
-
-
-def list_available_stock() -> list[dict]:
-    db = get_db()
-    if db is not None:
-        return list(db["stock"].find({"status": "available"}).sort("_id", 1))
-
-    with _LOCK:
-        return [dict(v) for v in _MEM_STOCK.values() if v.get("status") == "available"]
-
-
-def get_stock_by_id(stock_id: str) -> dict | None:
-    sid_str = str(stock_id or "").strip()
-    db = get_db()
-    if db is not None:
-        oid = _to_object_id(sid_str)
-        if oid is not None:
-            doc = db["stock"].find_one({"_id": oid})
-            if doc:
-                return doc
-        return db["stock"].find_one({"_id": sid_str})
-
-    with _LOCK:
-        doc = _MEM_STOCK.get(sid_str)
-        return dict(doc) if doc else None
+    except Exception:
+        pass
 
 
 def set_stock_item_price(stock_id: str, new_price: float) -> bool:
-    sid_str = str(stock_id or "").strip()
-    p_val = round(float(new_price), 2)
-    db = get_db()
-    if db is not None:
-        oid = _to_object_id(sid_str)
-        query = {"_id": oid} if oid is not None else {"_id": sid_str}
-        res = db["stock"].update_one(query, {"$set": {"price": p_val}})
-        return res.matched_count > 0
-
-    with _LOCK:
-        if sid_str in _MEM_STOCK:
-            _MEM_STOCK[sid_str]["price"] = p_val
-            return True
+    try:
+        res = get_db()["stock"].update_one(
+            {"_id": ObjectId(stock_id)},
+            {"$set": {"price": float(new_price), "updated_at": datetime.now(timezone.utc)}},
+        )
+        return res.matched_count == 1
+    except Exception:
         return False
 
 
-def claim_specific_account(stock_id: str, buyer_id: int) -> dict | None:
-    sid_str = str(stock_id or "").strip()
-    uid = int(buyer_id)
-    db = get_db()
-    if db is not None:
-        oid = _to_object_id(sid_str)
-        query = (
-            {"_id": oid, "status": "available"}
-            if oid is not None
-            else {"_id": sid_str, "status": "available"}
+def grant_account_access(stock_id: str, user_id: int):
+    try:
+        get_db()["stock"].update_one(
+            {"_id": ObjectId(stock_id)},
+            {
+                "$addToSet": {"access_users": int(user_id)},
+                "$set": {"last_used_by": int(user_id), "last_used_at": datetime.now(timezone.utc)},
+            },
         )
-        return db["stock"].find_one_and_update(
-            query,
-            {"$set": {"status": "sold", "buyer_id": uid, "sold_at": int(time.time())}},
-            return_document=True,
+    except Exception:
+        pass
+
+
+def mark_account_logged_out(stock_id: str):
+    try:
+        get_db()["stock"].update_one(
+            {"_id": ObjectId(stock_id)},
+            {"$set": {"status": "logged_out", "logged_out_at": datetime.now(timezone.utc)}},
         )
-
-    with _LOCK:
-        doc = _MEM_STOCK.get(sid_str)
-        if not doc or doc.get("status") != "available":
-            return None
-        doc["status"] = "sold"
-        doc["buyer_id"] = uid
-        doc["sold_at"] = int(time.time())
-        return dict(doc)
+    except Exception:
+        pass
 
 
-def create_order_record(user_id: int, stock_doc: dict) -> str:
-    order_doc = {
-        "user_id": int(user_id),
-        "stock_id": str(stock_doc.get("_id", "")),
-        "phone": str(stock_doc.get("phone", "")),
-        "country": str(stock_doc.get("country", "")),
-        "category_title": str(stock_doc.get("category_title", "")),
-        "price": round(float(stock_doc.get("price", 0.0)), 2),
-        "created_at": int(time.time()),
+def create_order_record(buyer_id: int, acc: dict, live_name: str) -> str:
+    orders = get_db()["orders"]
+    existing = orders.find_one({"buyer_id": int(buyer_id), "stock_id": str(acc["_id"])})
+    if existing:
+        return str(existing["_id"])
+    doc = {
+        "buyer_id": int(buyer_id), "stock_id": str(acc["_id"]),
+        "country": acc.get("country", "Global"), "live_name": live_name,
+        "price": float(acc.get("price", 0.0)), "phone": acc.get("phone", ""),
+        "created_at": datetime.now(timezone.utc),
     }
+    return str(orders.insert_one(doc).inserted_id)
+
+
+def list_user_orders(buyer_id: int):
+    return list(get_db()["orders"].find({"buyer_id": int(buyer_id)}).sort("created_at", -1).limit(20))
+
+
+def lock_and_submit_utr(user_id: int, utr: str, amount: float, upi_id: str):
     db = get_db()
-    if db is not None:
-        ins = db["orders"].insert_one(order_doc)
-        return str(ins.inserted_id)[-6:].upper()
-
-    oid = f"ORD{len(_MEM_ORDERS) + 1:04d}"
-    order_doc["_id"] = oid
-    with _LOCK:
-        _MEM_ORDERS.append(order_doc)
-    return oid
-
-
-def list_user_orders(user_id: int) -> list[dict]:
-    uid = int(user_id)
-    db = get_db()
-    if db is not None:
-        return list(db["orders"].find({"user_id": uid}).sort("_id", -1))
-
-    with _LOCK:
-        return [dict(o) for o in reversed(_MEM_ORDERS) if int(o.get("user_id", 0)) == uid]
-
-
-def lock_and_submit_utr(user_id: int, utr: str, amount: float, upi_id: str) -> tuple[str, str]:
-    clean_utr = str(utr or "").strip()
-    uid = int(user_id)
-    amt = round(float(amount), 2)
-    db = get_db()
-
-    if db is not None:
-        existing = db["utr_requests"].find_one({"utr": clean_utr})
-        if existing:
-            return str(existing["_id"]), "duplicate"
-        doc = {
-            "user_id": uid,
-            "utr": clean_utr,
-            "amount": amt,
-            "upi_id": str(upi_id or ""),
-            "status": "pending",
-            "created_at": int(time.time()),
-        }
-        ins = db["utr_requests"].insert_one(doc)
-        return str(ins.inserted_id), "ok"
-
-    with _LOCK:
-        if clean_utr in _MEM_USED_UTRS:
-            return "", "duplicate"
-        _MEM_USED_UTRS.add(clean_utr)
-        uid_str = f"UTR{int(time.time() * 1000)}"
-        _MEM_UTRS[uid_str] = {
-            "_id": uid_str,
-            "user_id": uid,
-            "utr": clean_utr,
-            "amount": amt,
-            "upi_id": str(upi_id or ""),
-            "status": "pending",
-            "created_at": int(time.time()),
-        }
-        return uid_str, "ok"
-
-
-def get_utr_by_id(utr_id: str) -> dict | None:
-    uid_str = str(utr_id or "").strip()
-    db = get_db()
-    if db is not None:
-        oid = _to_object_id(uid_str)
-        if oid is not None:
-            doc = db["utr_requests"].find_one({"_id": oid})
-            if doc:
-                return doc
-        return db["utr_requests"].find_one({"_id": uid_str})
-
-    with _LOCK:
-        doc = _MEM_UTRS.get(uid_str)
-        return dict(doc) if doc else None
-
-
-def set_utr_status(utr_id: str, status: str) -> bool:
-    uid_str = str(utr_id or "").strip()
-    st_val = str(status or "").strip()
-    db = get_db()
-    if db is not None:
-        oid = _to_object_id(uid_str)
-        query = {"_id": oid} if oid is not None else {"_id": uid_str}
-        res = db["utr_requests"].update_one(query, {"$set": {"status": st_val}})
-        return res.matched_count > 0
-
-    with _LOCK:
-        if uid_str in _MEM_UTRS:
-            _MEM_UTRS[uid_str]["status"] = st_val
-            return True
-        return False
+    try:
+        db["used_utrs"].insert_one(
+            {"utr": utr, "user_id": user_id, "amount": float(amount), "upi_id": upi_id, "locked_at": datetime.now(timezone.utc)}
+        )
+    except DuplicateKeyError:
+        return None, "used"
+    doc = {"user_id": user_id, "utr": utr, "amount": float(amount), "upi_id": upi_id, "status": "pending", "created_at": datetime.now(timezone.utc)}
+    return str(db["utr_requests"].insert_one(doc).inserted_id), "ok"
 
 
 def release_utr_lock(utr: str):
-    clean_utr = str(utr or "").strip()
-    if not clean_utr:
-        return
-    db = get_db()
-    if db is not None:
-        try:
-            db["utr_requests"].delete_one({"utr": clean_utr, "status": "declined"})
-        except Exception:
-            pass
-    with _LOCK:
-        _MEM_USED_UTRS.discard(clean_utr)
+    if utr:
+        get_db()["used_utrs"].delete_one({"utr": utr})
+
+
+def get_utr_by_id(utr_id: str):
+    try:
+        return get_db()["utr_requests"].find_one({"_id": ObjectId(utr_id)})
+    except Exception:
+        return None
+
+
+def set_utr_status(utr_id: str, status: str):
+    try:
+        get_db()["utr_requests"].update_one(
+            {"_id": ObjectId(utr_id)}, {"$set": {"status": status, "updated_at": datetime.now(timezone.utc)}}
+        )
+    except Exception:
+        pass
