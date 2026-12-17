@@ -1,7 +1,7 @@
-import os
 import asyncio
 import html
 import json
+import os
 import re
 import time
 import traceback
@@ -90,14 +90,15 @@ def doc_country_info(doc: dict) -> tuple[str, str, str]:
     return "GL", str(doc.get("country") or "Global"), "🌐"
 
 
-def short_label(flag: str, name: str, phone: str = "") -> str:
+def short_label(flag: str, name: str, phone: str = "", status: str = "unchecked") -> str:
+    prefix = "❌" if status in ("fail", "dead") else flag
     if phone:
-        return f"{flag} {phone}"
+        return f"{prefix} {phone}"
     raw = FLAG_RE.sub("", str(name or "").replace("⚠", "").replace("\ufe0f", ""))
     clean = re.sub(r"\s+", " ", raw).strip()
-    if len(clean) > 14:
-        clean = clean[:13].rstrip() + "…"
-    return f"{flag} {clean or 'Account'}"
+    if len(clean) > 13:
+        clean = clean[:12].rstrip() + "…"
+    return f"{prefix} {clean or 'Account'}"
 
 
 def btn(text: str, data: str = None, url: str = None, style: str = "success", emoji_id: str = None) -> dict:
@@ -133,12 +134,12 @@ def _bot_api_sync(method: str, payload: dict, retries: int = 2) -> dict:
         with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="ignore")
-        print(f"[BOT_API] {method} HTTP {e.code}: {raw}", flush=True)
+        raw_err = e.read().decode("utf-8", errors="ignore")
+        print(f"[BOT_API] {method} HTTP {e.code}: {raw_err}", flush=True)
         try:
-            err = json.loads(raw)
+            err = json.loads(raw_err)
         except Exception:
-            return {"ok": False, "description": raw}
+            return {"ok": False, "description": raw_err}
         desc = str(err.get("description", "")).lower()
         if "message is not modified" in desc:
             return {"ok": True, "not_modified": True}
@@ -197,6 +198,7 @@ CACHE_TTL = 180
 _META_KEY_CACHE = None
 SESSION_KEYS = ("encrypted_session", "enc_session", "session_string", "session_str", "string_session", "session", "pyro_session")
 TWOFA_KEYS = ("encrypted_2fa", "enc_2fa", "two_fa", "password", "twofa")
+ENV_KEY_NAMES = ("FERNET_KEY", "ENCRYPTION_KEY", "SECRET_KEY", "MASTER_KEY", "SESSION_KEY", "CRYPTO_KEY", "FERNET_SECRET", "KEY")
 
 
 def clear_live_cache(ids=None):
@@ -224,13 +226,24 @@ def _try_decrypt(val: str) -> tuple[str, str]:
         return decrypt_text(val), "ok"
     except Exception as e:
         last_err = type(e).__name__
-    for src, k in [("env", ((getattr(Config, "FERNET_KEY", None) or os.getenv("FERNET_KEY") or "") or "").strip()), ("meta", _META_KEY_CACHE)]:
-        if not k:
-            continue
+    candidates = []
+    for kname in ENV_KEY_NAMES:
+        kv = getattr(Config, kname, None) or os.getenv(kname) or ""
+        if isinstance(kv, (bytes, bytearray)):
+            kv = kv.decode("utf-8", errors="ignore")
+        kv = str(kv).strip()
+        if kv:
+            candidates.append((f"env:{kname}", kv))
+    if _META_KEY_CACHE:
+        candidates.append(("meta", _META_KEY_CACHE))
+    for src, k in candidates:
         try:
             return Fernet(k.encode("utf-8")).decrypt(val.encode("utf-8")).decode("utf-8"), f"ok:{src}"
         except Exception as e:
-            last_err = type(e).__name__
+            if type(e).__name__ == "InvalidToken":
+                last_err = "InvalidToken"
+            elif last_err == "Unknown":
+                last_err = type(e).__name__
     try:
         from db import get_db
         doc = get_db()["store_meta"].find_one({"_id": "encryption_key"})
@@ -239,7 +252,8 @@ def _try_decrypt(val: str) -> tuple[str, str]:
             _META_KEY_CACHE = raw_k.decode("utf-8") if isinstance(raw_k, bytes) else str(raw_k).strip()
             return Fernet(_META_KEY_CACHE.encode("utf-8")).decrypt(val.encode("utf-8")).decode("utf-8"), "ok:meta"
     except Exception as e:
-        last_err = type(e).__name__
+        if type(e).__name__ == "InvalidToken":
+            last_err = "InvalidToken"
     return "", f"DecryptFail({last_err})"
 
 
@@ -256,10 +270,10 @@ def inspect_session(doc: dict) -> tuple[str, str]:
                 last_err = f"{k}: {msg}"
             elif len(val) >= 150 and re.fullmatch(r"[A-Za-z0-9+/=_-]+", val):
                 return val, f"{k} (plain, len={len(val)})"
-    for k, raw in doc.items():
+    for k, raw_v in doc.items():
         if k in checked or k == "_id":
             continue
-        val = _as_text(raw)
+        val = _as_text(raw_v)
         if val.startswith("gAAAAA") and len(val) > 200:
             dec, msg = _try_decrypt(val)
             if dec:
@@ -268,6 +282,25 @@ def inspect_session(doc: dict) -> tuple[str, str]:
         elif len(val) >= 250 and re.fullmatch(r"[A-Za-z0-9+/=_-]+", val):
             return val, f"{k} (plain, len={len(val)})"
     return "", last_err
+
+
+def local_health(doc: dict) -> tuple[str, str]:
+    sid = str(doc["_id"])
+    s_str, s_msg = inspect_session(doc)
+    if not s_str:
+        return "fail", s_msg
+    cached = LIVE_CACHE.get(sid)
+    if cached:
+        if cached[1] is True:
+            return "ok", ""
+        if cached[1] in ("dead", "fail"):
+            return cached[1], cached[3]
+    h_st = doc.get("health_state")
+    if h_st == "ok":
+        return "ok", ""
+    if h_st in ("dead", "fail"):
+        return h_st, str(doc.get("health_err") or "Failed")
+    return "unchecked", ""
 
 
 def get_session_plain(doc: dict) -> str:
@@ -306,14 +339,15 @@ async def fetch_live_name(doc: dict, force: bool = False):
             return name, ok, uname, err
     s_str, s_msg = inspect_session(doc)
     if not s_str:
+        LIVE_CACHE[sid] = (fallback, "fail", "", s_msg, now)
         print(f"[LIVE_ERR] {sid}: {s_msg}", flush=True)
-        return fallback, None, "", s_msg
+        return fallback, "fail", "", s_msg
     cli = await _temp_client(sid, s_str)
     try:
         is_auth = await cli.connect()
         if not is_auth:
-            LIVE_CACHE[sid] = (fallback, False, "", "NotAuthorized", now)
-            return fallback, False, "", "NotAuthorized"
+            LIVE_CACHE[sid] = (fallback, "dead", "", "NotAuthorized", now)
+            return fallback, "dead", "", "NotAuthorized"
         first = last = uname_raw = ""
         try:
             res = await cli.invoke(raw.functions.users.GetUsers(id=[raw.types.InputUserSelf()]))
@@ -324,8 +358,7 @@ async def fetch_live_name(doc: dict, force: bool = False):
                 uname_raw = getattr(u, "username", None) or ""
         except (AuthKeyUnregistered, SessionRevoked, UserDeactivated, UserDeactivatedBan):
             raise
-        except Exception as e_raw:
-            print(f"[LIVE_RAW_ERR] {sid}: {type(e_raw).__name__}: {e_raw}", flush=True)
+        except Exception:
             me = await cli.get_me()
             first = getattr(me, "first_name", None) or ""
             last = getattr(me, "last_name", None) or ""
@@ -333,16 +366,13 @@ async def fetch_live_name(doc: dict, force: bool = False):
         live = " ".join(filter(None, [first, last])).strip() or fallback
         uname = f"@{uname_raw}" if uname_raw else ""
         LIVE_CACHE[sid] = (live, True, uname, "", now)
-        print(f"[LIVE_OK] {sid} -> {live}", flush=True)
         return live, True, uname, ""
     except (AuthKeyUnregistered, SessionRevoked, UserDeactivated, UserDeactivatedBan) as e:
         err = type(e).__name__
-        LIVE_CACHE[sid] = (fallback, False, "", err, now)
-        print(f"[LIVE_DEAD] {sid}: {err}", flush=True)
-        return fallback, False, "", err
+        LIVE_CACHE[sid] = (fallback, "dead", "", err, now)
+        return fallback, "dead", "", err
     except Exception as e:
         detail = f"{type(e).__name__}: {str(e)[:60]}"
-        print(f"[LIVE_ERR] {sid}: {detail}", flush=True)
         traceback.print_exc()
         return fallback, None, "", detail
     finally:
@@ -364,6 +394,10 @@ async def get_page_live_names(docs: list, force: bool = False) -> dict:
                 res = (saved_display_name(d), None, "", type(e).__name__)
             return sid, res
     return dict(await asyncio.gather(*[_one(d) for d in docs]))
+
+
+async def check_all_accounts(docs: list) -> dict:
+    return await get_page_live_names(docs, force=True)
 
 
 async def fetch_otp_and_2fa(doc: dict):

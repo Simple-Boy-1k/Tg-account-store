@@ -185,3 +185,17 @@ def mark_account_logged_out(stock_id: str):
         stock.update_many({"_id": {"$in": ids}}, {"$set": {"status": "logged_out", "logged_out_at": now}})
     except Exception:
         pass
+
+
+def update_account_health(stock_id: str, state: str, err: str = ""):
+    try:
+        get_db()["stock"].update_one(
+            {"_id": ObjectId(stock_id)},
+            {"$set": {
+                "health_state": str(state),
+                "health_err": str(err or "")[:120],
+                "health_checked_at": datetime.now(timezone.utc),
+            }},
+        )
+    except Exception:
+        pass
