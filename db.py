@@ -1,3 +1,4 @@
+import os
 import re
 from datetime import datetime, timezone
 from bson import ObjectId
@@ -24,8 +25,8 @@ def get_db():
 
 
 def get_or_create_fernet_key() -> str:
-    if Config.FERNET_KEY and Config.FERNET_KEY.strip():
-        return Config.FERNET_KEY.strip()
+    if (getattr(Config, "FERNET_KEY", None) or os.getenv("FERNET_KEY") or "") and (getattr(Config, "FERNET_KEY", None) or os.getenv("FERNET_KEY") or "").strip():
+        return (getattr(Config, "FERNET_KEY", None) or os.getenv("FERNET_KEY") or "").strip()
     meta = get_db()["store_meta"]
     doc = meta.find_one({"_id": "encryption_key"})
     if doc and doc.get("key"):

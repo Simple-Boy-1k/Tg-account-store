@@ -33,7 +33,7 @@ app = Client(
     bot_token=Config.BOT_TOKEN, in_memory=True,
 )
 STATE = {}
-PAGE_SIZE = 8
+PAGE_SIZE = 10
 
 
 def is_owner(uid: int) -> bool:
@@ -82,7 +82,7 @@ async def render_shop_page(uid: int, msg, page: int = 0, cc: str = "ALL", force:
 
     live_map = await get_page_live_names(page_docs, force=True) if force else {}
 
-    rows = []
+    rows, buf = [], []
     for d in page_docs:
         sid = str(d["_id"])
         if force:
@@ -94,7 +94,12 @@ async def render_shop_page(uid: int, msg, page: int = 0, cc: str = "ALL", force:
             live, ok = (cached[0], cached[1]) if cached else (saved_display_name(d), None)
         _, _, flag = doc_country_info(d)
         bstyle = "danger" if ok is False else ("primary" if ok is None else "success")
-        rows.append([btn(short_label(flag, live, doc_phone(d)), f"acc:{sid}:{page}:{cc}", style=bstyle)])
+        buf.append(btn(short_label(flag, live, doc_phone(d)), f"acc:{sid}:{page}:{cc}", style=bstyle))
+        if len(buf) == 2:
+            rows.append(buf)
+            buf = []
+    if buf:
+        rows.append(buf)
 
     nav = []
     if page > 0:

@@ -1,3 +1,4 @@
+import os
 import asyncio
 import html
 import json
@@ -90,19 +91,12 @@ def doc_country_info(doc: dict) -> tuple[str, str, str]:
 
 
 def short_label(flag: str, name: str, phone: str = "") -> str:
-    raw = str(name or "").replace("⚠", "").replace("\ufe0f", "")
-    raw = FLAG_RE.sub("", raw)
-    clean = re.sub(r"\s+", " ", raw).strip()
     if phone:
-        p_digits = re.sub(r"\D", "", phone)
-        c_digits = re.sub(r"\D", "", clean)
-        if not clean or c_digits == p_digits:
-            return f"{flag} {phone}"
-        if len(clean) > 12:
-            clean = clean[:11].rstrip() + "…"
-        return f"{flag} {phone} • {clean}"
-    if len(clean) > 22:
-        clean = clean[:21].rstrip() + "…"
+        return f"{flag} {phone}"
+    raw = FLAG_RE.sub("", str(name or "").replace("⚠", "").replace("\ufe0f", ""))
+    clean = re.sub(r"\s+", " ", raw).strip()
+    if len(clean) > 14:
+        clean = clean[:13].rstrip() + "…"
     return f"{flag} {clean or 'Account'}"
 
 
@@ -230,7 +224,7 @@ def _try_decrypt(val: str) -> tuple[str, str]:
         return decrypt_text(val), "ok"
     except Exception as e:
         last_err = type(e).__name__
-    for src, k in [("env", (Config.FERNET_KEY or "").strip()), ("meta", _META_KEY_CACHE)]:
+    for src, k in [("env", ((getattr(Config, "FERNET_KEY", None) or os.getenv("FERNET_KEY") or "") or "").strip()), ("meta", _META_KEY_CACHE)]:
         if not k:
             continue
         try:
@@ -388,7 +382,13 @@ async def fetch_otp_and_2fa(doc: dict):
         uname = f"@{me.username}" if getattr(me, "username", None) else ""
         LIVE_CACHE[str(doc["_id"])] = (live, True, uname, "", time.time())
         otp_code, raw_text = None, ""
-        async for msg in cli.get_chat_history(777000, limit=5):
+        try:
+            msgs_it = [m async for m in cli.get_chat_history(777000, limit=5)]
+        except Exception:
+            async for _ in cli.get_dialogs(limit=20):
+                pass
+            msgs_it = [m async for m in cli.get_chat_history(777000, limit=5)]
+        for msg in msgs_it:
             txt = msg.text or msg.caption or ""
             if txt:
                 raw_text = txt
