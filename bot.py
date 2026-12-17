@@ -22,7 +22,7 @@ from db import (
 from helpers import (
     api_edit_id, api_edit_msg, api_send, api_send_id,
     btn, clear_live_cache, detect_country, doc_country_info, doc_phone,
-    esc, fetch_live_name, fetch_otp_and_2fa, get_page_live_names,
+    esc, fetch_live_name, fetch_otp_and_2fa, get_page_live_names, inspect_session,
     logout_session_from_tg, markup, saved_display_name, short_label,
 )
 
@@ -87,9 +87,8 @@ async def render_shop_page(msg, page: int = 0, cc: str = "ALL", force: bool = Fa
         if ok is True and live != d.get("live_name"):
             update_live_name(sid, live)
         _, _, flag = doc_country_info(d)
-        disp = live if ok is not False else f"⚠{live}"
-        bstyle = "danger" if ok is False else "success"
-        buf.append(btn(short_label(flag, disp), f"acc:{sid}:{page}:{cc}", style=bstyle))
+        bstyle = "danger" if ok is False else ("primary" if ok is None else "success")
+        buf.append(btn(short_label(flag, live, doc_phone(d)), f"acc:{sid}:{page}:{cc}", style=bstyle))
         if len(buf) == 2:
             rows.append(buf)
             buf = []
@@ -274,7 +273,7 @@ async def handle_account_cb(query, data: str):
         return
 
     if cmd == "acc":
-        await query.answer("Loading...")
+        await query.answer()
         live, ok, uname, err = await fetch_live_name(acc, force=True)
         if ok is True and live != acc.get("live_name"):
             update_live_name(sid, live)
@@ -381,11 +380,11 @@ async def cb_router(_, query):
         await handle_account_cb(query, data)
     elif data.startswith("shop:p:"):
         _, _, p, cc = data.split(":", 3)
-        await query.answer("Loading...")
+        await query.answer()
         await render_shop_page(query.message, int(p), cc, force=False)
     elif data.startswith("shop:r:"):
         _, _, p, cc = data.split(":", 3)
-        await query.answer("Refreshing...")
+        await query.answer()
         await render_shop_page(query.message, int(p), cc, force=True)
     elif data == "shop:countries":
         counts = {"US": ("USA", "🇺🇸", 0), "IN": ("India", "🇮🇳", 0)}
@@ -424,6 +423,29 @@ async def cb_router(_, query):
         await query.answer("Removed.")
     else:
         await query.answer()
+
+
+@app.on_message(filters.private & filters.command("debugacc"))
+async def debugacc_cmd(_, message):
+    uid = message.from_user.id
+    if not is_owner(uid):
+        return
+    docs = list_active_accounts()
+    if not docs:
+        await api_send(uid, "No accounts in DB.")
+        return
+    lines = [f"<b>Debug ({len(docs)} accounts)</b>"]
+    for i, d in enumerate(docs[:3], 1):
+        _, s_msg = inspect_session(d)
+        live, ok, _, err = await fetch_live_name(d, force=True)
+        keys = ", ".join(sorted(d.keys()))
+        lines.append(
+            f"\n<b>#{i} {esc(saved_display_name(d))}</b>\n"
+            f"• Keys: <code>{esc(keys)}</code>\n"
+            f"• Session: <code>{esc(s_msg)}</code>\n"
+            f"• Live: <code>ok={ok} err={esc(err or 'none')} name={esc(live)}</code>"
+        )
+    await api_send(uid, "\n".join(lines))
 
 
 if __name__ == "__main__":

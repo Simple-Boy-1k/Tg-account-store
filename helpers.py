@@ -5,6 +5,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from cryptography.fernet import Fernet
 from pyrogram import Client
 from pyrogram.errors import (
     AuthKeyUnregistered, SessionRevoked,
@@ -31,23 +32,16 @@ COUNTRY_MAP = [
 ]
 TEXT_HINTS = [
     (r"\b(usa|u\.s\.a|u\.s|united states|america)\b", "US", "USA", "🇺🇸"),
-    (r"\bcanada\b", "CA", "Canada", "🇨🇦"),
-    (r"\b(india|indian)\b", "IN", "India", "🇮🇳"),
-    (r"\bbangladesh\b", "BD", "Bangladesh", "🇧🇩"),
-    (r"\bcolombia\b", "CO", "Colombia", "🇨🇴"),
-    (r"\bindonesia\b", "ID", "Indonesia", "🇮🇩"),
-    (r"\bnigeria\b", "NG", "Nigeria", "🇳🇬"),
-    (r"\bgermany\b", "DE", "Germany", "🇩🇪"),
-    (r"\b(uk|united kingdom|england)\b", "GB", "UK", "🇬🇧"),
-    (r"\bmyanmar\b", "MM", "Myanmar", "🇲🇲"),
-    (r"\byemen\b", "YE", "Yemen", "🇾🇪"),
-    (r"\btanzania\b", "TZ", "Tanzania", "🇹🇿"),
-    (r"\bmorocco\b", "MA", "Morocco", "🇲🇦"),
-    (r"\bchile\b", "CL", "Chile", "🇨🇱"),
-    (r"\bpakistan\b", "PK", "Pakistan", "🇵🇰"),
-    (r"\bnepal\b", "NP", "Nepal", "🇳🇵"),
-    (r"\brussia\b", "RU", "Russia", "🇷🇺"),
+    (r"\bcanada\b", "CA", "Canada", "🇨🇦"), (r"\b(india|indian)\b", "IN", "India", "🇮🇳"),
+    (r"\bbangladesh\b", "BD", "Bangladesh", "🇧🇩"), (r"\bcolombia\b", "CO", "Colombia", "🇨🇴"),
+    (r"\bindonesia\b", "ID", "Indonesia", "🇮🇩"), (r"\bnigeria\b", "NG", "Nigeria", "🇳🇬"),
+    (r"\bgermany\b", "DE", "Germany", "🇩🇪"), (r"\b(uk|united kingdom|england)\b", "GB", "UK", "🇬🇧"),
+    (r"\bmyanmar\b", "MM", "Myanmar", "🇲🇲"), (r"\byemen\b", "YE", "Yemen", "🇾🇪"),
+    (r"\btanzania\b", "TZ", "Tanzania", "🇹🇿"), (r"\bmorocco\b", "MA", "Morocco", "🇲🇦"),
+    (r"\bchile\b", "CL", "Chile", "🇨🇱"), (r"\bpakistan\b", "PK", "Pakistan", "🇵🇰"),
+    (r"\bnepal\b", "NP", "Nepal", "🇳🇵"), (r"\brussia\b", "RU", "Russia", "🇷🇺"),
 ]
+FLAG_RE = re.compile(r"[\U0001F1E6-\U0001F1FF]{2}")
 
 
 def esc(val) -> str:
@@ -94,8 +88,13 @@ def doc_country_info(doc: dict) -> tuple[str, str, str]:
     return "GL", str(doc.get("country") or "Global"), "🌐"
 
 
-def short_label(flag: str, name: str) -> str:
-    clean = re.sub(r"\s+", " ", str(name or "Account")).strip()
+def short_label(flag: str, name: str, phone: str = "") -> str:
+    raw = str(name or "").replace("⚠", "").replace("\ufe0f", "")
+    raw = FLAG_RE.sub("", raw)
+    clean = re.sub(r"\s+", " ", raw).strip()
+    if not clean:
+        digits = re.sub(r"\D", "", str(phone or ""))
+        clean = f"••{digits[-4:]}" if len(digits) >= 4 else "Account"
     if len(clean) > 16:
         clean = clean[:15] + "…"
     return f"{flag} {clean}"
@@ -144,14 +143,11 @@ def _bot_api_sync(method: str, payload: dict, retries: int = 2) -> dict:
             return {"ok": True, "not_modified": True}
         if retries > 0 and payload.get("reply_markup"):
             if "icon_custom_emoji_id" in desc:
-                p2 = dict(payload, reply_markup=_strip_btn_field(payload["reply_markup"], "icon_custom_emoji_id"))
-                return _bot_api_sync(method, p2, retries - 1)
+                return _bot_api_sync(method, dict(payload, reply_markup=_strip_btn_field(payload["reply_markup"], "icon_custom_emoji_id")), retries - 1)
             if "style" in desc:
-                p2 = dict(payload, reply_markup=_strip_btn_field(payload["reply_markup"], "style"))
-                return _bot_api_sync(method, p2, retries - 1)
+                return _bot_api_sync(method, dict(payload, reply_markup=_strip_btn_field(payload["reply_markup"], "style")), retries - 1)
         return err
     except Exception as e:
-        print(f"[BOT_API] {method} EXC: {e}", flush=True)
         return {"ok": False, "description": str(e)}
 
 
@@ -163,8 +159,7 @@ async def api_send(chat_id: int, text: str, kb: dict = None) -> dict:
 
 
 async def api_send_id(chat_id: int, text: str, kb: dict = None):
-    res = await api_send(chat_id, text, kb)
-    return res.get("result", {}).get("message_id")
+    return (await api_send(chat_id, text, kb)).get("result", {}).get("message_id")
 
 
 async def api_edit_id(chat_id: int, mid: int, text: str, kb: dict = None) -> dict:
@@ -182,9 +177,9 @@ async def api_edit_msg(msg, text: str, kb: dict = None) -> dict:
         return await api_send(msg.chat.id, text, kb)
     return await api_edit_id(msg.chat.id, msg.id, text, kb)
 
-
 LIVE_CACHE = {}
 CACHE_TTL = 180
+_META_KEY_CACHE = None
 SESSION_KEYS = ("encrypted_session", "enc_session", "session_string", "session_str", "string_session", "session", "pyro_session")
 TWOFA_KEYS = ("encrypted_2fa", "enc_2fa", "two_fa", "password", "twofa")
 
@@ -201,33 +196,79 @@ def saved_display_name(doc: dict) -> str:
     return doc.get("live_name") or doc.get("first_name") or doc.get("name") or doc.get("category_title") or doc_phone(doc) or "Account"
 
 
-def get_session_plain(doc: dict) -> str:
-    sid = str(doc.get("_id", ""))
-    for k in SESSION_KEYS:
-        val = str(doc.get(k) or "").strip()
-        if not val:
+def _as_text(val) -> str:
+    if isinstance(val, (bytes, bytearray)):
+        return bytes(val).decode("utf-8", errors="ignore").strip()
+    return val.strip() if isinstance(val, str) else ""
+
+
+def _try_decrypt(val: str) -> tuple[str, str]:
+    global _META_KEY_CACHE
+    last_err = "Unknown"
+    try:
+        return decrypt_text(val), "ok"
+    except Exception as e:
+        last_err = type(e).__name__
+    for src, k in [("env", (Config.FERNET_KEY or "").strip()), ("meta", _META_KEY_CACHE)]:
+        if not k:
             continue
-        if val.startswith("gAAAAA"):
-            try:
-                return decrypt_text(val)
-            except Exception as e:
-                print(f"[DECRYPT_ERR] {sid} key={k}: {e}", flush=True)
-                continue
-        if len(val) > 50:
-            return val
-    return ""
+        try:
+            return Fernet(k.encode("utf-8")).decrypt(val.encode("utf-8")).decode("utf-8"), f"ok:{src}"
+        except Exception as e:
+            last_err = type(e).__name__
+    try:
+        from db import get_db
+        doc = get_db()["store_meta"].find_one({"_id": "encryption_key"})
+        if doc and doc.get("key"):
+            raw_k = doc["key"]
+            _META_KEY_CACHE = raw_k.decode("utf-8") if isinstance(raw_k, bytes) else str(raw_k).strip()
+            return Fernet(_META_KEY_CACHE.encode("utf-8")).decrypt(val.encode("utf-8")).decode("utf-8"), "ok:meta"
+    except Exception as e:
+        last_err = type(e).__name__
+    return "", f"DecryptFail({last_err})"
+
+
+def inspect_session(doc: dict) -> tuple[str, str]:
+    last_err, checked = "No session field", set()
+    for k in SESSION_KEYS:
+        if k in doc and doc.get(k):
+            checked.add(k)
+            val = _as_text(doc.get(k))
+            if val.startswith("gAAAAA"):
+                dec, msg = _try_decrypt(val)
+                if dec:
+                    return dec, f"{k} ({msg}, len={len(dec)})"
+                last_err = f"{k}: {msg}"
+            elif len(val) >= 150 and re.fullmatch(r"[A-Za-z0-9+/=_-]+", val):
+                return val, f"{k} (plain, len={len(val)})"
+    for k, raw in doc.items():
+        if k in checked or k == "_id":
+            continue
+        val = _as_text(raw)
+        if val.startswith("gAAAAA") and len(val) > 200:
+            dec, msg = _try_decrypt(val)
+            if dec:
+                return dec, f"{k} ({msg}, len={len(dec)})"
+            last_err = f"{k}: {msg}"
+        elif len(val) >= 250 and re.fullmatch(r"[A-Za-z0-9+/=_-]+", val):
+            return val, f"{k} (plain, len={len(val)})"
+    return "", last_err
+
+
+def get_session_plain(doc: dict) -> str:
+    return inspect_session(doc)[0]
 
 
 def get_2fa_plain(doc: dict) -> str:
     for k in TWOFA_KEYS:
-        val = str(doc.get(k) or "").strip()
+        val = _as_text(doc.get(k))
         if not val:
             continue
         if val.startswith("gAAAAA"):
-            try:
-                return decrypt_text(val)
-            except Exception:
-                continue
+            dec, _ = _try_decrypt(val)
+            if dec:
+                return dec
+            continue
         return val
     return ""
 
@@ -248,10 +289,10 @@ async def fetch_live_name(doc: dict, force: bool = False):
         name, ok, uname, err, ts = LIVE_CACHE[sid]
         if now - ts < CACHE_TTL:
             return name, ok, uname, err
-    s_str = get_session_plain(doc)
+    s_str, s_msg = inspect_session(doc)
     if not s_str:
-        print(f"[LIVE_ERR] {sid}: no_session keys={list(doc.keys())}", flush=True)
-        return fallback, False, "", "Session missing/key mismatch"
+        print(f"[LIVE_ERR] {sid}: {s_msg}", flush=True)
+        return fallback, None, "", s_msg
     cli = await _temp_client(sid, s_str)
     try:
         await cli.connect()
@@ -259,7 +300,7 @@ async def fetch_live_name(doc: dict, force: bool = False):
         live = " ".join(filter(None, [me.first_name, me.last_name])).strip() or fallback
         uname = f"@{me.username}" if getattr(me, "username", None) else ""
         LIVE_CACHE[sid] = (live, True, uname, "", now)
-        print(f"[LIVE_OK] {sid} -> {live} {uname}", flush=True)
+        print(f"[LIVE_OK] {sid} -> {live}", flush=True)
         return live, True, uname, ""
     except (AuthKeyUnregistered, SessionRevoked, UserDeactivated, UserDeactivatedBan) as e:
         err = type(e).__name__
@@ -286,8 +327,7 @@ async def get_page_live_names(docs: list, force: bool = False) -> dict:
             try:
                 res = await asyncio.wait_for(fetch_live_name(d, force=force), timeout=12.0)
             except Exception as e:
-                print(f"[LIVE_TIMEOUT] {sid}: {type(e).__name__}", flush=True)
-                res = (saved_display_name(d), None, "", "Timeout")
+                res = (saved_display_name(d), None, "", type(e).__name__)
             return sid, res
     return dict(await asyncio.gather(*[_one(d) for d in docs]))
 
