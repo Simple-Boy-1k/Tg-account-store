@@ -1,15 +1,15 @@
 import asyncio
-import inspect
+import html
+import json
 import re
 import time
+import urllib.error
+import urllib.request
 from pyrogram import Client
 from pyrogram.errors import (
-    AuthKeyUnregistered,
-    SessionRevoked,
-    UserDeactivated,
-    UserDeactivatedBan,
+    AuthKeyUnregistered, SessionRevoked,
+    UserDeactivated, UserDeactivatedBan,
 )
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from config import Config
 from crypto_utils import decrypt_text
 
@@ -29,12 +29,37 @@ COUNTRY_MAP = [
     ("20", "EG", "Egypt", "🇪🇬"), ("27", "ZA", "South Africa", "🇿🇦"),
     ("7", "RU", "Russia", "🇷🇺"), ("1", "US", "USA", "🇺🇸"),
 ]
-_BTN_PARAMS = inspect.signature(InlineKeyboardButton.__init__).parameters
+TEXT_HINTS = [
+    (r"\b(usa|u\.s\.a|u\.s|united states|america)\b", "US", "USA", "🇺🇸"),
+    (r"\bcanada\b", "CA", "Canada", "🇨🇦"),
+    (r"\b(india|indian)\b", "IN", "India", "🇮🇳"),
+    (r"\bbangladesh\b", "BD", "Bangladesh", "🇧🇩"),
+    (r"\bcolombia\b", "CO", "Colombia", "🇨🇴"),
+    (r"\bindonesia\b", "ID", "Indonesia", "🇮🇩"),
+    (r"\bnigeria\b", "NG", "Nigeria", "🇳🇬"),
+    (r"\bgermany\b", "DE", "Germany", "🇩🇪"),
+    (r"\b(uk|united kingdom|england)\b", "GB", "UK", "🇬🇧"),
+    (r"\bmyanmar\b", "MM", "Myanmar", "🇲🇲"),
+    (r"\byemen\b", "YE", "Yemen", "🇾🇪"),
+    (r"\btanzania\b", "TZ", "Tanzania", "🇹🇿"),
+    (r"\bmorocco\b", "MA", "Morocco", "🇲🇦"),
+    (r"\bchile\b", "CL", "Chile", "🇨🇱"),
+    (r"\bpakistan\b", "PK", "Pakistan", "🇵🇰"),
+    (r"\bnepal\b", "NP", "Nepal", "🇳🇵"),
+    (r"\brussia\b", "RU", "Russia", "🇷🇺"),
+]
+
+
+def esc(val) -> str:
+    return html.escape(str(val if val is not None else ""))
 
 
 def doc_phone(doc: dict) -> str:
-    p = str(doc.get("phone") or doc.get("phone_number") or "").strip()
-    return p if (not p or p.startswith("+")) else f"+{p}"
+    for k in ("phone", "phone_number", "number", "mobile", "tel"):
+        if doc.get(k):
+            p = re.sub(r"[\s\-()]", "", str(doc[k]).strip())
+            return p if p.startswith("+") else f"+{p}"
+    return ""
 
 
 def detect_country(phone: str) -> tuple[str, str, str]:
@@ -46,64 +71,122 @@ def detect_country(phone: str) -> tuple[str, str, str]:
 
 
 def doc_country_info(doc: dict) -> tuple[str, str, str]:
-    p = doc_phone(doc)
-    cc = doc.get("country_code")
+    blob = f"{doc.get('country', '')} {doc.get('category_title', '')}".lower()
+    cc = str(doc.get("country_code") or "").upper().strip()
+    if cc in ("US", "USA"):
+        return "US", "USA", "🇺🇸"
+    if cc == "CA":
+        return "CA", "Canada", "🇨🇦"
     if cc:
         for _, code, name, flag in COUNTRY_MAP:
             if code == cc:
                 return code, name, flag
+    p = doc_phone(doc)
     if p:
-        return detect_country(p)
+        code, name, flag = detect_country(p)
+        if code == "US" and re.search(r"\bcanada\b", blob):
+            return "CA", "Canada", "🇨🇦"
+        if code != "GL":
+            return code, name, flag
+    for pat, code, name, flag in TEXT_HINTS:
+        if re.search(pat, blob):
+            return code, name, flag
     return "GL", str(doc.get("country") or "Global"), "🌐"
 
 
-def btn(text: str, data: str = None, url: str = None, style: str = "success"):
-    kw = {"url": url} if url else {"callback_data": data}
-    if "style" in _BTN_PARAMS and style:
-        kw["style"] = style
+def short_label(flag: str, name: str) -> str:
+    clean = re.sub(r"\s+", " ", str(name or "Account")).strip()
+    if len(clean) > 16:
+        clean = clean[:15] + "…"
+    return f"{flag} {clean}"
+
+
+def btn(text: str, data: str = None, url: str = None, style: str = "success", emoji_id: str = None) -> dict:
+    b = {"text": str(text)}
+    if url:
+        b["url"] = str(url)
+    else:
+        b["callback_data"] = str(data)
+    if style in ("success", "primary", "danger"):
+        b["style"] = style
+    if emoji_id and str(emoji_id).isdigit():
+        b["icon_custom_emoji_id"] = str(emoji_id)
+    return b
+
+
+def markup(rows: list) -> dict:
+    return {"inline_keyboard": rows}
+
+
+def _strip_btn_field(kb: dict, field: str) -> dict:
+    rows = [[{k: v for k, v in b.items() if k != field} for b in r] for r in kb.get("inline_keyboard", [])]
+    return {"inline_keyboard": rows}
+
+
+def _bot_api_sync(method: str, payload: dict, retries: int = 2) -> dict:
+    url = f"https://api.telegram.org/bot{Config.BOT_TOKEN}/{method}"
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
     try:
-        return InlineKeyboardButton(text, **kw)
-    except TypeError:
-        return InlineKeyboardButton(text, **({"url": url} if url else {"callback_data": data}))
-
-
-def markup(rows):
-    return InlineKeyboardMarkup(rows)
-
-
-def short_label(flag: str, name: str, price: float) -> str:
-    clean = re.sub(r"\s+", " ", str(name or "Acc")).strip()
-    if len(clean) > 12:
-        clean = clean[:11] + "…"
-    tag = "FREE" if float(price or 0) <= 0 else f"₹{float(price):.0f}"
-    return f"{flag} {clean} • {tag}"
-
-
-def _decrypt_safe(val: str) -> str:
-    if not val:
-        return ""
-    try:
-        return decrypt_text(val)
-    except Exception:
-        return val if len(val) > 50 else ""
-
-
-def get_session_plain(doc: dict) -> str:
-    if doc.get("encrypted_session"):
-        return _decrypt_safe(doc["encrypted_session"])
-    return str(doc.get("session_string") or doc.get("session") or "")
-
-
-def get_2fa_plain(doc: dict) -> str:
-    if doc.get("encrypted_2fa"):
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="ignore")
+        print(f"[BOT_API] {method} HTTP {e.code}: {raw}", flush=True)
         try:
-            return decrypt_text(doc["encrypted_2fa"])
+            err = json.loads(raw)
         except Exception:
-            return ""
-    return str(doc.get("two_fa") or doc.get("password") or "")
+            return {"ok": False, "description": raw}
+        desc = str(err.get("description", "")).lower()
+        if "message is not modified" in desc:
+            return {"ok": True, "not_modified": True}
+        if retries > 0 and payload.get("reply_markup"):
+            if "icon_custom_emoji_id" in desc:
+                p2 = dict(payload, reply_markup=_strip_btn_field(payload["reply_markup"], "icon_custom_emoji_id"))
+                return _bot_api_sync(method, p2, retries - 1)
+            if "style" in desc:
+                p2 = dict(payload, reply_markup=_strip_btn_field(payload["reply_markup"], "style"))
+                return _bot_api_sync(method, p2, retries - 1)
+        return err
+    except Exception as e:
+        print(f"[BOT_API] {method} EXC: {e}", flush=True)
+        return {"ok": False, "description": str(e)}
+
+
+async def api_send(chat_id: int, text: str, kb: dict = None) -> dict:
+    p = {"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
+    if kb:
+        p["reply_markup"] = kb
+    return await asyncio.to_thread(_bot_api_sync, "sendMessage", p)
+
+
+async def api_send_id(chat_id: int, text: str, kb: dict = None):
+    res = await api_send(chat_id, text, kb)
+    return res.get("result", {}).get("message_id")
+
+
+async def api_edit_id(chat_id: int, mid: int, text: str, kb: dict = None) -> dict:
+    if not mid:
+        return await api_send(chat_id, text, kb)
+    p = {"chat_id": chat_id, "message_id": mid, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
+    if kb:
+        p["reply_markup"] = kb
+    res = await asyncio.to_thread(_bot_api_sync, "editMessageText", p)
+    return res if res.get("ok") else await api_send(chat_id, text, kb)
+
+
+async def api_edit_msg(msg, text: str, kb: dict = None) -> dict:
+    if getattr(msg, "photo", None):
+        return await api_send(msg.chat.id, text, kb)
+    return await api_edit_id(msg.chat.id, msg.id, text, kb)
+
 
 LIVE_CACHE = {}
 CACHE_TTL = 180
+SESSION_KEYS = ("encrypted_session", "enc_session", "session_string", "session_str", "string_session", "session", "pyro_session")
+TWOFA_KEYS = ("encrypted_2fa", "enc_2fa", "two_fa", "password", "twofa")
 
 
 def clear_live_cache(ids=None):
@@ -115,14 +198,38 @@ def clear_live_cache(ids=None):
 
 
 def saved_display_name(doc: dict) -> str:
-    return (
-        doc.get("live_name")
-        or doc.get("first_name")
-        or doc.get("name")
-        or doc.get("category_title")
-        or doc_phone(doc)
-        or "Account"
-    )
+    return doc.get("live_name") or doc.get("first_name") or doc.get("name") or doc.get("category_title") or doc_phone(doc) or "Account"
+
+
+def get_session_plain(doc: dict) -> str:
+    sid = str(doc.get("_id", ""))
+    for k in SESSION_KEYS:
+        val = str(doc.get(k) or "").strip()
+        if not val:
+            continue
+        if val.startswith("gAAAAA"):
+            try:
+                return decrypt_text(val)
+            except Exception as e:
+                print(f"[DECRYPT_ERR] {sid} key={k}: {e}", flush=True)
+                continue
+        if len(val) > 50:
+            return val
+    return ""
+
+
+def get_2fa_plain(doc: dict) -> str:
+    for k in TWOFA_KEYS:
+        val = str(doc.get(k) or "").strip()
+        if not val:
+            continue
+        if val.startswith("gAAAAA"):
+            try:
+                return decrypt_text(val)
+            except Exception:
+                continue
+        return val
+    return ""
 
 
 async def _temp_client(sid: str, s_str: str) -> Client:
@@ -133,49 +240,56 @@ async def _temp_client(sid: str, s_str: str) -> Client:
     )
 
 
-async def fetch_live_name(doc: dict, force: bool = False) -> tuple[str, bool | None]:
+async def fetch_live_name(doc: dict, force: bool = False):
     sid = str(doc["_id"])
     fallback = saved_display_name(doc)
     now = time.time()
     if not force and sid in LIVE_CACHE:
-        name, ok, ts = LIVE_CACHE[sid]
+        name, ok, uname, err, ts = LIVE_CACHE[sid]
         if now - ts < CACHE_TTL:
-            return name, ok
+            return name, ok, uname, err
     s_str = get_session_plain(doc)
     if not s_str:
-        return fallback, False
+        print(f"[LIVE_ERR] {sid}: no_session keys={list(doc.keys())}", flush=True)
+        return fallback, False, "", "Session missing/key mismatch"
     cli = await _temp_client(sid, s_str)
     try:
-        await cli.start()
+        await cli.connect()
         me = await cli.get_me()
         live = " ".join(filter(None, [me.first_name, me.last_name])).strip() or fallback
-        LIVE_CACHE[sid] = (live, True, now)
-        return live, True
-    except (AuthKeyUnregistered, SessionRevoked, UserDeactivated, UserDeactivatedBan):
-        LIVE_CACHE[sid] = (fallback, False, now)
-        return fallback, False
-    except Exception:
-        return fallback, None
+        uname = f"@{me.username}" if getattr(me, "username", None) else ""
+        LIVE_CACHE[sid] = (live, True, uname, "", now)
+        print(f"[LIVE_OK] {sid} -> {live} {uname}", flush=True)
+        return live, True, uname, ""
+    except (AuthKeyUnregistered, SessionRevoked, UserDeactivated, UserDeactivatedBan) as e:
+        err = type(e).__name__
+        LIVE_CACHE[sid] = (fallback, False, "", err, now)
+        print(f"[LIVE_DEAD] {sid}: {err}", flush=True)
+        return fallback, False, "", err
+    except Exception as e:
+        err = type(e).__name__
+        print(f"[LIVE_ERR] {sid}: {err}: {e}", flush=True)
+        return fallback, None, "", err
     finally:
         try:
-            await cli.stop()
+            if cli.is_connected:
+                await cli.disconnect()
         except Exception:
             pass
 
 
 async def get_page_live_names(docs: list, force: bool = False) -> dict:
-    sem = asyncio.Semaphore(4)
-
+    sem = asyncio.Semaphore(3)
     async def _one(d):
+        sid = str(d["_id"])
         async with sem:
             try:
-                res = await asyncio.wait_for(fetch_live_name(d, force=force), timeout=5.0)
-            except Exception:
-                res = (saved_display_name(d), None)
-            return str(d["_id"]), res
-
-    pairs = await asyncio.gather(*[_one(d) for d in docs])
-    return dict(pairs)
+                res = await asyncio.wait_for(fetch_live_name(d, force=force), timeout=12.0)
+            except Exception as e:
+                print(f"[LIVE_TIMEOUT] {sid}: {type(e).__name__}", flush=True)
+                res = (saved_display_name(d), None, "", "Timeout")
+            return sid, res
+    return dict(await asyncio.gather(*[_one(d) for d in docs]))
 
 
 async def fetch_otp_and_2fa(doc: dict):
@@ -186,7 +300,8 @@ async def fetch_otp_and_2fa(doc: dict):
     try:
         me = await cli.get_me()
         live = " ".join(filter(None, [me.first_name, me.last_name])).strip() or saved_display_name(doc)
-        LIVE_CACHE[str(doc["_id"])] = (live, True, time.time())
+        uname = f"@{me.username}" if getattr(me, "username", None) else ""
+        LIVE_CACHE[str(doc["_id"])] = (live, True, uname, "", time.time())
         otp_code, raw_text = None, ""
         async for msg in cli.get_chat_history(777000, limit=5):
             txt = msg.text or msg.caption or ""
