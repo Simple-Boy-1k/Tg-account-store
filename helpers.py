@@ -218,29 +218,8 @@ def _as_text(val) -> str:
 
 
 def _try_decrypt(val: str) -> tuple[str, str]:
-    global _META_KEY_CACHE
-    last_err = "Unknown"
-    try:
-        return decrypt_text(val), "ok"
-    except Exception as e:
-        last_err = type(e).__name__
-    for src, k in [("env", ((getattr(Config, "FERNET_KEY", None) or os.getenv("FERNET_KEY") or "") or "").strip()), ("meta", _META_KEY_CACHE)]:
-        if not k:
-            continue
-        try:
-            return Fernet(k.encode("utf-8")).decrypt(val.encode("utf-8")).decode("utf-8"), f"ok:{src}"
-        except Exception as e:
-            last_err = type(e).__name__
-    try:
-        from db import get_db
-        doc = get_db()["store_meta"].find_one({"_id": "encryption_key"})
-        if doc and doc.get("key"):
-            raw_k = doc["key"]
-            _META_KEY_CACHE = raw_k.decode("utf-8") if isinstance(raw_k, bytes) else str(raw_k).strip()
-            return Fernet(_META_KEY_CACHE.encode("utf-8")).decrypt(val.encode("utf-8")).decode("utf-8"), "ok:meta"
-    except Exception as e:
-        last_err = type(e).__name__
-    return "", f"DecryptFail({last_err})"
+    from key_recovery import try_decrypt_any
+    return try_decrypt_any(val, decrypt_text)
 
 
 def inspect_session(doc: dict) -> tuple[str, str]:

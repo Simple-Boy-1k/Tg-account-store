@@ -135,8 +135,51 @@ def save_direct_account(
 
 
 def list_active_accounts():
-    docs = list(get_db()["stock"].find({"status": {"$nin": ["logged_out", "deleted", "duplicate"]}}))
-    kept, _ = _pick_unique_and_dups(docs)
+    stock = get_db()["stock"]
+    lo_p, lo_u = set(), set()
+    for d in stock.find({"status": "logged_out"}, {"phone": 1, "phone_number": 1, "number": 1, "tg_user_id": 1}):
+        pd = _phone_digits(d)
+        u = str(d.get("tg_user_id") or "").strip()
+        if pd:
+            lo_p.add(pd)
+        if u:
+            lo_u.add(u)
+    raw_docs = list(stock.find({"status": {"$nin": ["logged_out", "deleted"]}}))
+    docs = []
+    for d in raw_docs:
+        if d.get("status") == "duplicate":
+            pd = _phone_digits(d)
+            u = str(d.get("tg_user_id") or "").strip()
+            if (pd and pd in lo_p) or (u and u in lo_u):
+                continue
+        docs.append(d)
+    p_cnt, u_cnt = {}, {}
+    for d in docs:
+        pd = _phone_digits(d)
+        u = str(d.get("tg_user_id") or "").strip()
+        if pd:
+            p_cnt[pd] = p_cnt.get(pd, 0) + 1
+        if u:
+            u_cnt[u] = u_cnt.get(u, 0) + 1
+    from helpers import inspect_session
+    def _rank(d):
+        pd = _phone_digits(d)
+        u = str(d.get("tg_user_id") or "").strip()
+        is_dup = (pd and p_cnt.get(pd, 0) > 1) or (u and u_cnt.get(u, 0) > 1)
+        has_s = 1 if _has_session(d) else 0
+        ok_s = (1 if inspect_session(d)[0] else 0) if (is_dup and has_s) else has_s
+        return (ok_s, has_s, _ts(d))
+    kept, seen_p, seen_u = [], set(), set()
+    for d in sorted(docs, key=_rank, reverse=True):
+        pd = _phone_digits(d)
+        u = str(d.get("tg_user_id") or "").strip()
+        if (pd and pd in seen_p) or (u and u in seen_u):
+            continue
+        if pd:
+            seen_p.add(pd)
+        if u:
+            seen_u.add(u)
+        kept.append(d)
     kept.sort(key=_ts, reverse=True)
     return kept
 
