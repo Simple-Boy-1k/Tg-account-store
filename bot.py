@@ -498,5 +498,25 @@ async def dedupe_cmd(_, message):
     )
 
 
+@app.on_message(filters.private & filters.command("keycheck"))
+async def keycheck_cmd(_, message):
+    uid = message.from_user.id
+    if not is_owner(uid):
+        return
+    from keycheck import run_keycheck
+    res = await asyncio.to_thread(run_keycheck)
+    dbs = esc(", ".join(res["dbs"]))
+    cols = esc(", ".join(res["cols"]))
+    hits = "\n".join("• <code>" + esc(x) + "</code>" for x in res["hits"]) or "• None"
+    msg = (
+        "<b>Key Check</b>\n"
+        + "• OK: <code>" + str(res["ok"]) + "</code> (" + esc(res["ok_r"]) + ")\n"
+        + "• Fail: <code>" + str(res["fl"]) + "</code> (" + esc(res["fl_r"]) + ", len=" + esc(res["fl_l"]) + ")\n"
+        + "• DBs: <code>" + dbs + "</code>\n"
+        + "• Cols: <code>" + cols + "</code>\n\n<b>Keys Found:</b>\n" + hits
+    )
+    await api_send(uid, msg)
+
+
 if __name__ == "__main__":
     app.run()
