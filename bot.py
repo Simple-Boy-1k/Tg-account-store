@@ -577,5 +577,87 @@ async def cb_router(_, query):
         await api_answer_cb(query.id, f"Error: {type(e).__name__}: {str(e)[:80]}", show_alert=True)
 
 
+@app.on_message(filters.private & filters.command("keyscan"))
+async def keyscan_cmd(_, message):
+    uid = message.from_user.id
+    if not is_owner(uid):
+        return
+
+    def _scan():
+        import base64
+        from cryptography.fernet import Fernet
+        from db import get_db
+
+        db = get_db()
+        try:
+            dbs = [x for x in db.client.list_database_names() if x not in ("admin", "local", "config")]
+        except Exception:
+            dbs = [db.name]
+        cols = db.list_collection_names()
+        stock = list_active_accounts()
+        st_counts = {}
+        for d in stock:
+            s_str, s_msg = inspect_session(d)
+            if s_str:
+                tag = s_msg.split("(", 1)[-1].split(",")[0].rstrip(")") if "(" in s_msg else "ok"
+                k = f"OK:{tag}"
+            else:
+                k = f"FAIL:{s_msg[:35]}"
+            st_counts[k] = st_counts.get(k, 0) + 1
+
+        s_fields = ("encrypted_session", "enc_session", "session_string", "session_str", "string_session", "session")
+        key_hits = []
+        for cname in cols:
+            try:
+                for doc in db[cname].find().limit(100):
+                    if not isinstance(doc, dict):
+                        continue
+                    for fk, fv in doc.items():
+                        if fk == "_id":
+                            continue
+                        sv = fv.decode("utf-8", errors="ignore").strip() if isinstance(fv, (bytes, bytearray)) else (fv.strip() if isinstance(fv, str) else "")
+                        if 40 <= len(sv) <= 48 and not sv.startswith("gAAAAA"):
+                            try:
+                                if len(base64.urlsafe_b64decode(sv.encode("utf-8"))) != 32:
+                                    continue
+                                f = Fernet(sv.encode("utf-8"))
+                                unlocks = 0
+                                for sd in stock:
+                                    for sf in s_fields:
+                                        cv = sd.get(sf)
+                                        if isinstance(cv, (bytes, bytearray)):
+                                            cv = cv.decode("utf-8", errors="ignore").strip()
+                                        if isinstance(cv, str) and cv.strip().startswith("gAAAAA"):
+                                            try:
+                                                f.decrypt(cv.strip().encode("utf-8"))
+                                                unlocks += 1
+                                                break
+                                            except Exception:
+                                                pass
+                                key_hits.append(f"{cname}.{fk} (_id={doc.get('_id')}): unlocks={unlocks}")
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+        return dbs, cols, st_counts, key_hits
+
+    dbs, cols, st_counts, key_hits = await asyncio.to_thread(_scan)
+    lines = [
+        "<b>Key Scan Report</b>",
+        f"• <b>DBs:</b> <code>{esc(', '.join(dbs))}</code>",
+        f"• <b>Collections:</b> <code>{esc(', '.join(cols))}</code>",
+        "\n<b>Session States:</b>",
+    ]
+    for k, v in sorted(st_counts.items()):
+        lines.append(f"• <code>{esc(k)}</code>: <b>{v}</b>")
+    lines.append("\n<b>Fernet Keys Found:</b>")
+    if key_hits:
+        for h in key_hits[:15]:
+            lines.append(f"• <code>{esc(h)}</code>")
+    else:
+        lines.append("• None")
+    await api_send(uid, "\n".join(lines))
+
+
 if __name__ == "__main__":
     app.run()
